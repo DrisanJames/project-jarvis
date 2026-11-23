@@ -88,6 +88,11 @@ var (
 		// 2026-11-23: the activation split (Homer's per-day drill). Of the cohort introduced on `day`, how many
 		// opened / clicked since. activated = opened OR clicked OR the queue's own engaged mark.
 		"cohort_opened", "cohort_clicked",
+		// 2026-11-23: the five-email table (total volume, activated, churned per step). step_total_k = people who
+		// reached email k on `day`; step_activated_k = of the people whose last email was step k that day, how many
+		// opened or clicked. Churned at step k = touch_k - step_activated_k.
+		"step_total_1", "step_total_2", "step_total_3", "step_total_4", "step_total_5",
+		"step_activated_1", "step_activated_2", "step_activated_3", "step_activated_4", "step_activated_5",
 	}
 	pipelineISPParent = map[string]string{
 		"windstream": "longtail",
@@ -290,36 +295,38 @@ type pipelineISP struct {
 // pipelineFigures is shared by an ISP row and the lane total. One field per
 // stage (latest day), then the derived values.
 type pipelineFigures struct {
-	Received          *int64 `json:"received"`
-	Raw               *int64 `json:"raw"`
-	CleanedOK         *int64 `json:"cleaned_ok"`
-	CleanedRejected   *int64 `json:"cleaned_rejected"`
-	Clean             *int64 `json:"clean"`
-	UniqueMailed      *int64 `json:"unique_mailed"`
-	Target            *int64 `json:"target"`
-	Contract          *int64 `json:"contract"`
-	FirstMailed       *int64 `json:"first_mailed"`
-	InFunnel          *int64 `json:"in_funnel"`
-	Promoted          *int64 `json:"promoted"`
-	Retired           *int64 `json:"retired"`
-	DirtyOutsideQueue *int64 `json:"dirty_outside_queue"`
-	Touch1            *int64 `json:"touch_1"`
-	Touch2            *int64 `json:"touch_2"`
-	Touch3            *int64 `json:"touch_3"`
-	Touch4            *int64 `json:"touch_4"`
-	Touch5            *int64 `json:"touch_5"`
-	CohortMailed      *int64 `json:"cohort_mailed"`
-	CohortActivated   *int64 `json:"cohort_activated"`
-	CohortOpened      *int64 `json:"cohort_opened"`
-	CohortClicked     *int64 `json:"cohort_clicked"`
-	RampTarget        *int64 `json:"ramp_target"`
-	CleaningOrdered   *int64 `json:"cleaning_ordered"`
-	CleaningPassed    *int64 `json:"cleaning_passed"`
-	CleaningCostCents *int64 `json:"cleaning_cost_cents"`
-	Arrivals          *int64 `json:"arrivals"`
-	Sent              *int64 `json:"sent"`
-	Delivered         *int64 `json:"delivered"`
-	Deferred          *int64 `json:"deferred"`
+	Received          *int64    `json:"received"`
+	Raw               *int64    `json:"raw"`
+	CleanedOK         *int64    `json:"cleaned_ok"`
+	CleanedRejected   *int64    `json:"cleaned_rejected"`
+	Clean             *int64    `json:"clean"`
+	UniqueMailed      *int64    `json:"unique_mailed"`
+	Target            *int64    `json:"target"`
+	Contract          *int64    `json:"contract"`
+	FirstMailed       *int64    `json:"first_mailed"`
+	InFunnel          *int64    `json:"in_funnel"`
+	Promoted          *int64    `json:"promoted"`
+	Retired           *int64    `json:"retired"`
+	DirtyOutsideQueue *int64    `json:"dirty_outside_queue"`
+	Touch1            *int64    `json:"touch_1"`
+	Touch2            *int64    `json:"touch_2"`
+	Touch3            *int64    `json:"touch_3"`
+	Touch4            *int64    `json:"touch_4"`
+	Touch5            *int64    `json:"touch_5"`
+	CohortMailed      *int64    `json:"cohort_mailed"`
+	CohortActivated   *int64    `json:"cohort_activated"`
+	CohortOpened      *int64    `json:"cohort_opened"`
+	CohortClicked     *int64    `json:"cohort_clicked"`
+	StepTotal         [5]*int64 `json:"-"`
+	StepActivated     [5]*int64 `json:"-"`
+	RampTarget        *int64    `json:"ramp_target"`
+	CleaningOrdered   *int64    `json:"cleaning_ordered"`
+	CleaningPassed    *int64    `json:"cleaning_passed"`
+	CleaningCostCents *int64    `json:"cleaning_cost_cents"`
+	Arrivals          *int64    `json:"arrivals"`
+	Sent              *int64    `json:"sent"`
+	Delivered         *int64    `json:"delivered"`
+	Deferred          *int64    `json:"deferred"`
 
 	DaysOfSupply *float64 `json:"days_of_supply"`
 	PctOfTarget  *float64 `json:"pct_of_target"`
@@ -396,6 +403,14 @@ func (f *pipelineFigures) slot(stage string) **int64 {
 		return &f.Delivered
 	case "deferred":
 		return &f.Deferred
+	}
+	for k := 0; k < 5; k++ {
+		if stage == fmt.Sprintf("step_total_%d", k+1) {
+			return &f.StepTotal[k]
+		}
+		if stage == fmt.Sprintf("step_activated_%d", k+1) {
+			return &f.StepActivated[k]
+		}
 	}
 	return nil
 }
