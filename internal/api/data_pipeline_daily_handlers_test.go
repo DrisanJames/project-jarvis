@@ -126,6 +126,34 @@ func TestDataPipelineRollup_EnumValidation(t *testing.T) {
 	}
 }
 
+// The activation split (2026-11-23): the two new stage names validate; a misspelt one still does not.
+func TestDataPipelineRollup_CohortSplitStagesAccepted(t *testing.T) {
+	one := int64(1)
+	rows := []pipelineRow{
+		{Day: "2026-11-19", Lane: "ses", ISP: "microsoft", Stage: "cohort_opened", N: &one},
+		{Day: "2026-11-19", Lane: "ses", ISP: "microsoft", Stage: "cohort_clicked", N: &one},
+	}
+	if err := validatePipelineRows(rows); err != nil {
+		t.Fatalf("cohort_opened / cohort_clicked must validate: %v", err)
+	}
+	bad := []pipelineRow{{Day: "2026-11-19", Lane: "ses", ISP: "microsoft", Stage: "cohort_open", N: &one}}
+	if err := validatePipelineRows(bad); err == nil {
+		t.Fatal("cohort_open must be rejected")
+	}
+	// The summary carries the split and its rate next to the activation rate.
+	out := summaryFrom(t, sqlmock.NewRows(dpCols).
+		AddRow("2026-11-10", "microsoft", "cohort_mailed", "", "", int64(200)).
+		AddRow("2026-11-10", "microsoft", "cohort_activated", "", "", int64(50)).
+		AddRow("2026-11-10", "microsoft", "cohort_opened", "", "", int64(40)).
+		AddRow("2026-11-10", "microsoft", "cohort_clicked", "", "", int64(20)))
+	if len(out.Activation) != 1 || out.Activation[0].Opened == nil || *out.Activation[0].Opened != 40 || out.Activation[0].OpenRate == nil || *out.Activation[0].OpenRate != 20 {
+		t.Fatalf("activation split missing: %+v", out.Activation)
+	}
+	if out.Series[0].Stages["cohort_clicked"] != 20 {
+		t.Fatalf("series must carry cohort_clicked: %+v", out.Series[0].Stages)
+	}
+}
+
 func TestDataPipelineRollup_BatchBounded(t *testing.T) {
 	t.Setenv("ADMIN_API_KEY", "k")
 	h, _ := newDPRouter(t)

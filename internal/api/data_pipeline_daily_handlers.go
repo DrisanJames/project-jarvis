@@ -85,6 +85,9 @@ var (
 		"cohort_mailed", "cohort_activated", "ramp_target",
 		"cleaning_ordered", "cleaning_passed", "cleaning_cost_cents",
 		"arrivals", "sent", "delivered", "deferred",
+		// 2026-11-23: the activation split (Homer's per-day drill). Of the cohort introduced on `day`, how many
+		// opened / clicked since. activated = opened OR clicked OR the queue's own engaged mark.
+		"cohort_opened", "cohort_clicked",
 	}
 	pipelineISPParent = map[string]string{
 		"windstream": "longtail",
@@ -307,6 +310,8 @@ type pipelineFigures struct {
 	Touch5            *int64 `json:"touch_5"`
 	CohortMailed      *int64 `json:"cohort_mailed"`
 	CohortActivated   *int64 `json:"cohort_activated"`
+	CohortOpened      *int64 `json:"cohort_opened"`
+	CohortClicked     *int64 `json:"cohort_clicked"`
 	RampTarget        *int64 `json:"ramp_target"`
 	CleaningOrdered   *int64 `json:"cleaning_ordered"`
 	CleaningPassed    *int64 `json:"cleaning_passed"`
@@ -371,6 +376,10 @@ func (f *pipelineFigures) slot(stage string) **int64 {
 		return &f.CohortMailed
 	case "cohort_activated":
 		return &f.CohortActivated
+	case "cohort_opened":
+		return &f.CohortOpened
+	case "cohort_clicked":
+		return &f.CohortClicked
 	case "ramp_target":
 		return &f.RampTarget
 	case "cleaning_ordered":
@@ -465,6 +474,10 @@ type pipelineCohort struct {
 	Mailed    *int64   `json:"mailed"`
 	Activated *int64   `json:"activated"`
 	Rate      *float64 `json:"rate"`
+	// The split (null until the rollup posts it): opened / clicked since introduction, open_rate = opened ÷ mailed × 100.
+	Opened   *int64   `json:"opened"`
+	Clicked  *int64   `json:"clicked"`
+	OpenRate *float64 `json:"open_rate"`
 }
 
 // pipelineCleaningNight: one night's Email Oversight order for one ISP.
@@ -763,8 +776,10 @@ func buildPipelineSummary(out *pipelineSummaryResponse, all []pipelineDBRow) {
 			out.Series = append(out.Series, p)
 			mailed, activated := val(d, isp, "cohort_mailed"), val(d, isp, "cohort_activated")
 			if mailed != nil || activated != nil {
+				opened, clicked := val(d, isp, "cohort_opened"), val(d, isp, "cohort_clicked")
 				out.Activation = append(out.Activation, pipelineCohort{
 					Day: d, ISP: isp, Mailed: mailed, Activated: activated, Rate: ratio(activated, mailed, 100),
+					Opened: opened, Clicked: clicked, OpenRate: ratio(opened, mailed, 100),
 				})
 			}
 			ord, pass, cost := val(d, isp, "cleaning_ordered"), val(d, isp, "cleaning_passed"), val(d, isp, "cleaning_cost_cents")
