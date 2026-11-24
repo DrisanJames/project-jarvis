@@ -152,3 +152,21 @@ func TestNonCpmDisplayName(t *testing.T) {
 		}
 	}
 }
+
+// 2026-11-24: Liberty November read 323,277 short because 20 campaigns were
+// built 10-31 for 11-01, and Loan Depot read 428,890 over because its name
+// pattern matched a lane carrying the Liberty offer. Both maps must carry the
+// send-date floor and the other-deal's-offer exclusion.
+func TestDealMapCountsBySendDateAndSkipsAnotherDealsOffer(t *testing.T) {
+	for name, q := range map[string]string{"org map": dealCampaignMapCTE, "deal set": dealCampaignSetSubquery()} {
+		if !strings.Contains(q, "COALESCE(c.started_at, c.scheduled_at, c.created_at)") && !strings.Contains(q, "COALESCE(started_at, scheduled_at, created_at)") {
+			t.Errorf("%s: membership floor must look at the send date, not only created_at", name)
+		}
+		if strings.Count(q, "INTERVAL '7 days'") != 3 {
+			t.Errorf("%s: all three floored paths must share the same floor, got %d", name, strings.Count(q, "INTERVAL '7 days'"))
+		}
+		if !strings.Contains(q, "FROM mailing_cpm_deals d2") {
+			t.Errorf("%s: name-pattern path must skip campaigns carrying another deal's offer", name)
+		}
+	}
+}

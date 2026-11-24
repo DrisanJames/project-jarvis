@@ -820,7 +820,7 @@ func (h *CpmPlannerHandlers) loadAllDealEventCounts(orgID string, deals []cpmDea
 func dealCampaignSetSubquery() string {
 	return `(
 		SELECT id FROM mailing_campaigns
-		WHERE organization_id = $1 AND offer_id = NULLIF($3,'')::uuid AND created_at >= $2
+		WHERE organization_id = $1 AND offer_id = NULLIF($3,'')::uuid AND created_at >= $2::timestamptz - INTERVAL '7 days' AND GREATEST(created_at, COALESCE(started_at, scheduled_at, created_at)) >= $2
 		UNION
 		SELECT campaign_id FROM mailing_cpm_deal_campaigns WHERE deal_id = $4
 		UNION
@@ -828,7 +828,9 @@ func dealCampaignSetSubquery() string {
 		-- Inert when the deal has no pattern set.
 		SELECT id FROM mailing_campaigns
 		WHERE organization_id = $1 AND NULLIF($5,'') IS NOT NULL
-		  AND name ILIKE $5 AND created_at >= $2
+		  AND name ILIKE $5 AND created_at >= $2::timestamptz - INTERVAL '7 days' AND GREATEST(created_at, COALESCE(started_at, scheduled_at, created_at)) >= $2
+		  AND (offer_id IS NULL OR offer_id = NULLIF($3,'')::uuid OR NOT EXISTS (
+			SELECT 1 FROM mailing_cpm_deals d2 WHERE d2.organization_id = $1 AND d2.offer_id = mailing_campaigns.offer_id))
 		UNION
 		-- Stamped offer_key branch: campaign_attribution.go stamps lowercased
 		-- keys (slug-map cratoolpro_slug, board-name token = slug-map
@@ -836,7 +838,7 @@ func dealCampaignSetSubquery() string {
 		-- the same dictionary. Inert when the deal has no everflow id.
 		SELECT id FROM mailing_campaigns
 		WHERE organization_id = $1 AND NULLIF($6,'') IS NOT NULL
-		  AND created_at >= $2
+		  AND created_at >= $2::timestamptz - INTERVAL '7 days' AND GREATEST(created_at, COALESCE(started_at, scheduled_at, created_at)) >= $2
 		  AND offer_key IN (
 			SELECT lower(cratoolpro_slug) FROM mailing_offer_slug_map WHERE everflow_offer_id = $6
 			UNION
@@ -2283,12 +2285,20 @@ func (h *CpmPlannerHandlers) loadDealsLite(orgID string) ([]cpmDeal, map[string]
 // ∪ earmarks ∪ name-pattern ∪ stamped offer_key) for ALL of an org's deals at
 // once — the whole-org analogue of dealCampaignSetSubquery() (same four
 // paths). $1 = org id; queries appending to it may use $2+ freely.
+//
+// Membership floor (2026-11-24): a campaign belongs when it is BUILT OR SENT on
+// or after the deal's start date, built no more than 7 days ahead. The old
+// created_at-only floor dropped the 20 Liberty campaigns built 10-31 for 11-01
+// (323,277 emails missing from the November deal). The name-pattern path skips
+// a campaign that carries another deal's offer: "% - loanDepot%" also matched
+// the LOANDEPOT-RELEASE lane while it carried Liberty (428,890 emails counted
+// to Loan Depot, and to Liberty by offer id).
 const dealCampaignMapCTE = `
 	WITH dm AS (
 		SELECT d.id AS deal_id, c.id AS campaign_id
 		FROM mailing_cpm_deals d
 		JOIN mailing_campaigns c ON c.organization_id = d.organization_id
-			AND d.offer_id IS NOT NULL AND c.offer_id = d.offer_id AND c.created_at >= d.start_date
+			AND d.offer_id IS NOT NULL AND c.offer_id = d.offer_id AND c.created_at >= d.start_date - INTERVAL '7 days' AND GREATEST(c.created_at, COALESCE(c.started_at, c.scheduled_at, c.created_at)) >= d.start_date
 		WHERE d.organization_id = $1
 		UNION
 		SELECT dc.deal_id, dc.campaign_id
@@ -2299,7 +2309,10 @@ const dealCampaignMapCTE = `
 		FROM mailing_cpm_deals d
 		JOIN mailing_campaigns c ON c.organization_id = d.organization_id
 			AND COALESCE(d.campaign_name_pattern,'') <> '' AND c.name ILIKE d.campaign_name_pattern
-			AND c.created_at >= d.start_date
+			AND c.created_at >= d.start_date - INTERVAL '7 days' AND GREATEST(c.created_at, COALESCE(c.started_at, c.scheduled_at, c.created_at)) >= d.start_date
+			-- A campaign that carries ANOTHER deal's offer belongs to that deal, whatever its name says.
+			AND (c.offer_id IS NULL OR c.offer_id IS NOT DISTINCT FROM d.offer_id OR NOT EXISTS (
+				SELECT 1 FROM mailing_cpm_deals d2 WHERE d2.organization_id = d.organization_id AND d2.offer_id = c.offer_id))
 		WHERE d.organization_id = $1
 		UNION
 		-- Stamped offer_key branch (mirrors dealCampaignSetSubquery): the
@@ -2309,7 +2322,7 @@ const dealCampaignMapCTE = `
 		FROM mailing_cpm_deals d
 		JOIN mailing_offer_slug_map sm ON sm.everflow_offer_id = d.everflow_offer_id
 		JOIN mailing_campaigns c ON c.organization_id = d.organization_id
-			AND c.created_at >= d.start_date
+			AND c.created_at >= d.start_date - INTERVAL '7 days' AND GREATEST(c.created_at, COALESCE(c.started_at, c.scheduled_at, c.created_at)) >= d.start_date
 			AND (c.offer_key = lower(sm.cratoolpro_slug)
 			     OR (COALESCE(sm.offer_name,'') <> '' AND c.offer_key = lower(sm.offer_name)))
 		WHERE d.organization_id = $1 AND COALESCE(d.everflow_offer_id,'') <> ''
