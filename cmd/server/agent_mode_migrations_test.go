@@ -1,0 +1,49 @@
+package main
+
+import (
+	"os"
+	"strings"
+	"testing"
+)
+
+// The lane-mode slice: one statement per entry, a CHECK that refuses anything but shadow|live, every seed shadow,
+// a re-boot never resets a flip (ON CONFLICT DO NOTHING), and the slice is wired into runStartupMigrations.
+func TestAgentModeMigrations_ShapeSeedAndWiring(t *testing.T) {
+	if len(agentModeMigrations) != 2 {
+		t.Fatalf("want create + seed, got %d", len(agentModeMigrations))
+	}
+	create, seed := agentModeMigrations[0].sql, agentModeMigrations[1].sql
+	for _, m := range agentModeMigrations {
+		if strings.Contains(m.sql, ";") {
+			t.Errorf("%s: one statement per entry", m.name)
+		}
+	}
+	if kind, ident, _ := classifyMigrationStatement(create); kind != migStmtCreateTable || ident != "agent_lane_modes" {
+		t.Errorf("skip probe must classify CREATE TABLE agent_lane_modes, got %v %q", kind, ident)
+	}
+	for _, want := range []string{"org_id      UUID NOT NULL", "DEFAULT 'shadow' CHECK (mode IN ('shadow','live'))", "PRIMARY KEY (org_id, lane)", "updated_by", "reason", "updated_at"} {
+		if !strings.Contains(create, want) {
+			t.Errorf("create lacks %q", want)
+		}
+	}
+	if !strings.Contains(seed, "ON CONFLICT (org_id, lane) DO NOTHING") {
+		t.Error("seed must never overwrite an operator's flip")
+	}
+	// Only the two warm-up boxes the operator made live on 2026-11-25 are seeded live; every other lane is shadow.
+	if strings.Count(seed, "'live'") != 2 || !strings.Contains(seed, "('warmup_colo2',          'live'") || !strings.Contains(seed, "('warmup_colo3',          'live'") {
+		t.Error("only warmup_colo2 and warmup_colo3 may be seeded live")
+	}
+	for _, lane := range []string{"seslane", "warmup_colo2", "warmup_colo3", "gmail_desk", "scheduling_agent",
+		"scheduling_supervisor", "nx_cold_pmta", "nx_cold_colo1", "mk_lanes", "kumo_warm", "warmup_pmta_a", "warmup_pmta_b", "warmup_colo1"} {
+		if !strings.Contains(seed, "('"+lane+"',") {
+			t.Errorf("seed lacks %s", lane)
+		}
+	}
+	src, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(src), "migrations = append(migrations, agentModeMigrations...)") {
+		t.Error("agentModeMigrations is not appended in runStartupMigrations")
+	}
+}

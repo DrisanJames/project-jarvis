@@ -13138,6 +13138,12 @@ END $$`},
 			ON CONFLICT (organization_id, brand_code, isp) DO NOTHING`},
 	}
 
+	// Lane agent modes (operator 2026-11-25: "It should be a database flag we can
+	// set"): one editable shadow|live row per lane agent, GET/PUT
+	// /api/mailing/agents/modes (internal/api/agent_modes.go). A brand-new tiny
+	// table + an idempotent seed — O(1), fits the 5s slice (agent_mode_migrations.go).
+	migrations = append(migrations, agentModeMigrations...)
+
 	// REQ-118 Drip Supply Chain schema (§1). Appended rather than inlined so
 	// the entries stay a package-level value a unit test can parse without a
 	// database; ordering is unchanged (they run last, exactly as if they had

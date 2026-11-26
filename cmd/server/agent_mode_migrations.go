@@ -1,0 +1,46 @@
+package main
+
+// Lane agent modes (operator 2026-11-25: "It should be a database flag we can set. That way when we want to turn it
+// on, we do not need a deployment"). ONE editable row per lane agent, mode shadow|live (CHECK, default shadow), read
+// by the agents through GET /api/mailing/agents/modes/{lane} and set through PUT on the same path
+// (internal/api/agent_modes.go), every change audited into data_pipeline_agent_log.
+//
+// Every entry is ONE statement (migrationSkipProbe classifies by leading keyword) and O(1) inside the 5s budget: the
+// table is new and tiny, the seed is thirteen rows (ON CONFLICT DO NOTHING — a re-boot never resets an operator's flip).
+// Every seed is 'shadow' except warmup_colo2 / warmup_colo3 (live by operator ruling 2026-11-25). A row is inert until its agent's code reads it: on 2026-11-25 only `seslane`
+// (agents/seslane shadow + swap) reads its row; the other nine agents already act live and do not read the table yet.
+// Rollback = DROP TABLE agent_lane_modes; nothing references it.
+
+var agentModeMigrations = []struct {
+	name string
+	sql  string
+}{
+	{"agent_lane_modes_create", `CREATE TABLE IF NOT EXISTS agent_lane_modes (
+		org_id      UUID NOT NULL,
+		lane        TEXT NOT NULL CHECK (lane ~ '^[a-z0-9_]{1,64}$'),
+		mode        TEXT NOT NULL DEFAULT 'shadow' CHECK (mode IN ('shadow','live')),
+		description TEXT NOT NULL DEFAULT '',
+		updated_by  TEXT NOT NULL DEFAULT 'seed',
+		reason      TEXT NOT NULL DEFAULT '',
+		updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+		PRIMARY KEY (org_id, lane)
+	)`},
+	{"agent_lane_modes_seed_20261125", `INSERT INTO agent_lane_modes (org_id, lane, mode, description, updated_by, reason)
+		SELECT '00000000-0000-0000-0000-000000000001'::uuid, l, m, d, 'seed', 'seeded 2026-11-26'
+		FROM (VALUES
+			('seslane',               'shadow', 'SES board agent (agents/seslane): per brand x provider step + in-day content swap — READ by code'),
+			('warmup_colo2',          'live', 'warm-up agent colo2 (agents/warmup) — LIVE by operator 2026-11-25'),
+			('warmup_colo3',          'live', 'warm-up agent colo3 (agents/warmup) — LIVE by operator 2026-11-25'),
+			('gmail_desk',            'shadow', 'Gmail desk (agents/jobs/gmail_daily.py) — acts live today, row not read yet'),
+			('scheduling_agent',      'shadow', 'scheduling agent (agents/jobs/scheduling_agent.py) — acts live today, row not read yet'),
+			('scheduling_supervisor', 'shadow', 'scheduling supervisor (agents/jobs/scheduling_supervisor.py) — acts live today, row not read yet'),
+			('nx_cold_pmta',          'shadow', 'nx cold, PMTA lanes (agents/jobs/nx_cold_cohort.py) — acts live today, row not read yet'),
+			('nx_cold_colo1',         'shadow', 'nx cold, Colo 1 Kumo lanes (agents/jobs/nx_cold_cohort.py) — acts live today, row not read yet'),
+			('mk_lanes',              'shadow', 'mk yahoo lanes (agents/jobs/mk_lanes.py) — acts live today, row not read yet'),
+			('warmup_pmta_a',         'shadow', 'warm-up agent watch-only on PMTA A (agents/warmup) — records what it would decide, changes nothing'),
+			('warmup_pmta_b',         'shadow', 'warm-up agent watch-only on PMTA B (agents/warmup) — records what it would decide, changes nothing'),
+			('warmup_colo1',          'shadow', 'warm-up agent watch-only on Colo 1 Kumo (agents/warmup) — records what it would decide, changes nothing'),
+			('kumo_warm',             'shadow', 'Kumo warm / em.* (agents/scheduling/kumo_warm.py) — acts live today, row not read yet')
+		) AS s(l, m, d)
+		ON CONFLICT (org_id, lane) DO NOTHING`},
+}

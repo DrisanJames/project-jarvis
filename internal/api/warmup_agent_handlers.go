@@ -47,6 +47,7 @@ type WarmupAgentService struct {
 	agentsBucket string // jarvis-agents ECS state mirror (scheduling + data agents, change ledger)
 	agentsPrefix string
 	err          error
+	modes        *AgentModeService // GET/PUT /agents/modes (agent_modes.go); nil = not mounted
 }
 
 var warmupInstRe = regexp.MustCompile(`^[a-z0-9]{2,16}$`)
@@ -83,7 +84,16 @@ func (s *WarmupAgentService) RegisterRoutes(r chi.Router) {
 	})
 	r.Route("/agents", func(ar chi.Router) {
 		ar.Get("/overview", s.handleAgentsOverview)
+		if s.modes != nil { // lane agent modes (agent_modes.go) share the /agents prefix: chi allows one Route per prefix
+			s.modes.routes(ar)
+		}
 	})
+}
+
+// WithModes mounts GET/PUT /agents/modes (the lane agent shadow|live flag, agent_modes.go) on this service's /agents route.
+func (s *WarmupAgentService) WithModes(m *AgentModeService) *WarmupAgentService {
+	s.modes = m
+	return s
 }
 
 // agentsOverview — the scheduling agent (plan 21:00 MT + supervisor), the data
