@@ -24,6 +24,7 @@ import (
 	"log"
 	"os"
 	"sort"
+	"strings"
 
 	"github.com/google/uuid"
 )
@@ -32,6 +33,7 @@ type waveABVariant struct {
 	CreativeID uuid.UUID // mailing_ab_variants.id — stamped into queue.creative_id
 	SnapshotID uuid.UUID // per-variant content snapshot
 	SplitPct   int
+	Subject    string // per-variant subject; empty = the campaign's subject (operator 2026-11-25: test the full package)
 }
 
 func waveABSplitDisabled() bool {
@@ -40,14 +42,16 @@ func waveABSplitDisabled() bool {
 
 // loadWaveABVariants resolves a campaign's A/B variants into per-variant content
 // snapshots. Returns nil (split disabled) unless there are >=2 usable variants.
-// Variant subjects/from_names are deliberately IGNORED on this path — the operator's
-// test isolates the creative (same subject both arms).
+// Each variant carries its own body AND subject (operator 2026-11-25: the unit under test
+// is the full package — subject + preheader + body; the preheader rides inside the variant
+// HTML). A variant with an empty subject mails the campaign's subject. from_name is still
+// ignored: the persona never rotates.
 func loadWaveABVariants(ctx context.Context, db *sql.DB, campaignID uuid.UUID, waveID, plainContent string, locked bool) []waveABVariant {
 	if waveABSplitDisabled() {
 		return nil
 	}
 	rows, err := db.QueryContext(ctx, `
-		SELECT v.id, COALESCE(v.html_content, ''), COALESCE(v.split_percent, 0)
+		SELECT v.id, COALESCE(v.html_content, ''), COALESCE(v.split_percent, 0), COALESCE(v.subject, '')
 		FROM mailing_ab_variants v
 		JOIN mailing_ab_tests t ON t.id = v.test_id
 		WHERE t.campaign_id = $1 AND COALESCE(t.status,'') NOT IN ('cancelled','completed')
@@ -60,14 +64,15 @@ func loadWaveABVariants(ctx context.Context, db *sql.DB, campaignID uuid.UUID, w
 	defer rows.Close()
 
 	type raw struct {
-		id    uuid.UUID
-		html  string
-		split int
+		id      uuid.UUID
+		html    string
+		split   int
+		subject string
 	}
 	var raws []raw
 	for rows.Next() {
 		var r raw
-		if err := rows.Scan(&r.id, &r.html, &r.split); err != nil {
+		if err := rows.Scan(&r.id, &r.html, &r.split, &r.subject); err != nil {
 			log.Printf("[ab-split] variant scan failed campaign=%s: %v — sending single-variant", campaignID, err)
 			return nil
 		}
@@ -102,7 +107,7 @@ func loadWaveABVariants(ctx context.Context, db *sql.DB, campaignID uuid.UUID, w
 			log.Printf("[ab-split] variant snapshot failed campaign=%s variant=%s: %v — sending single-variant", campaignID, r.id, serr)
 			return nil
 		}
-		out = append(out, waveABVariant{CreativeID: r.id, SnapshotID: snapID, SplitPct: r.split})
+		out = append(out, waveABVariant{CreativeID: r.id, SnapshotID: snapID, SplitPct: r.split, Subject: strings.TrimSpace(r.subject)})
 	}
 	// Deterministic order regardless of DB ordering quirks.
 	sort.Slice(out, func(i, j int) bool { return out[i].CreativeID.String() < out[j].CreativeID.String() })
@@ -123,4 +128,16 @@ func pickWaveABVariant(subscriberID uuid.UUID, variants []waveABVariant) int {
 		}
 	}
 	return len(variants) - 1
+}
+
+// waveABSubject is the subject base for one recipient: the assigned variant's subject when it
+// has one, else the campaign's. Callers apply the same per-recipient mutation to either.
+func waveABSubject(base string, subscriberID uuid.UUID, variants []waveABVariant) string {
+	if len(variants) == 0 {
+		return base
+	}
+	if s := variants[pickWaveABVariant(subscriberID, variants)].Subject; s != "" {
+		return s
+	}
+	return base
 }

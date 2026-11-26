@@ -117,3 +117,24 @@ func TestKumoExpirationIsSoft(t *testing.T) {
 		t.Errorf("expiration should force a 4.x soft DSN, got %q", rec.DSNStatus)
 	}
 }
+
+// A refusal about OUR sender address must never be filed as a bad mailbox:
+// that category feeds global suppression (2026-08-11 incident: sending domains
+// with no MX were refused 5.1.0 / 5.1.8 and real subscribers were suppressed).
+func TestMapKumoBounceCat_SenderSideRefusalsDoNotSuppress(t *testing.T) {
+	suppressing := map[string]bool{"bad-mailbox": true, "bad-domain": true, "inactive-mailbox": true, "quota-issues": true}
+	for _, dsn := range []string{"5.1.0", "5.1.7", "5.1.8", "5.1.9"} {
+		if got := mapKumoBounceCat("", dsn); got != "policy-related" || suppressing[got] {
+			t.Errorf("dsn %s -> %q, want policy-related (no suppression)", dsn, got)
+		}
+	}
+	for dsn, want := range map[string]string{"5.1.1": "bad-mailbox", "5.1.3": "bad-mailbox", "5.1.6": "bad-mailbox", "5.1.10": "bad-mailbox", "5.1.2": "bad-domain", "5.2.1": "inactive-mailbox", "5.2.2": "quota-issues"} {
+		if got := mapKumoBounceCat("", dsn); got != want {
+			t.Errorf("dsn %s -> %q, want %q", dsn, got, want)
+		}
+	}
+	// Kumo's own classification still wins over the DSN.
+	if got := mapKumoBounceCat("InvalidRecipient", "5.1.0"); got != "bad-mailbox" {
+		t.Errorf("classified InvalidRecipient -> %q, want bad-mailbox", got)
+	}
+}

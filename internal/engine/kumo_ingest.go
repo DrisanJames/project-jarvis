@@ -113,9 +113,20 @@ func mapKumoBounceCat(class, dsn string) string {
 		return "message-expired"
 	}
 	// Fall back to the DSN for the suppression-critical hard categories.
+	// Only the RECIPIENT-address codes of RFC 3463 §3.2 (and RFC 7505's 5.1.10)
+	// may suppress. 5.1.0 / 5.1.7 / 5.1.8 describe OUR sender address: a sending
+	// domain that lost its MX is refused with them, and filing those as
+	// bad-mailbox permanently suppressed 4,106 real subscribers (2026-07-10 →
+	// 2026-08-11). They are a policy refusal, never a property of the recipient.
+	switch dsn {
+	case "5.1.1", "5.1.3", "5.1.6", "5.1.10":
+		return "bad-mailbox"
+	case "5.1.2":
+		return "bad-domain"
+	}
 	switch {
 	case strings.HasPrefix(dsn, "5.1."):
-		return "bad-mailbox"
+		return "policy-related"
 	case dsn == "5.2.1":
 		return "inactive-mailbox"
 	case strings.HasPrefix(dsn, "5.2."):

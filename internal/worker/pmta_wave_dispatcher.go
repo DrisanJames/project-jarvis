@@ -954,9 +954,11 @@ func enqueueWaveSetBased(ctx context.Context, tx *sql.Tx, db *sql.DB, capChecker
 			}
 		}
 
-		recipientSubject := p.baseSubject
+		// A/B: the assigned variant's subject (ab_split.go); the campaign's when there is no split.
+		subjectBase := waveABSubject(p.baseSubject, rec.subscriberID, abVariants)
+		recipientSubject := subjectBase
 		if !p.isLocked {
-			recipientSubject = mutateSubjectLine(p.baseSubject, computeMutationSeed(rec.subscriberID, p.waveID), p.brandKey)
+			recipientSubject = mutateSubjectLine(subjectBase, computeMutationSeed(rec.subscriberID, p.waveID), p.brandKey)
 		}
 
 		idempotencyKey := outboxIdempotencyKey(p.campaignID, rec.subscriberID, p.waveUUID)

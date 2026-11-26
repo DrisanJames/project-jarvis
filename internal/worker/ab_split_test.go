@@ -64,8 +64,8 @@ func TestLoadWaveABVariants_KillSwitchSkipsQuery(t *testing.T) {
 func TestLoadWaveABVariants_SingleVariantDisables(t *testing.T) {
 	db, mock, _ := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
 	defer db.Close()
-	rows := sqlmock.NewRows([]string{"id", "html_content", "split_percent"}).
-		AddRow(uuid.New().String(), "<html>only-one</html>", 100)
+	rows := sqlmock.NewRows([]string{"id", "html_content", "split_percent", "subject"}).
+		AddRow(uuid.New().String(), "<html>only-one</html>", 100, "")
 	mock.ExpectQuery(`FROM mailing_ab_variants`).WillReturnRows(rows)
 	if got := loadWaveABVariants(context.Background(), db, uuid.New(), "w1", "", false); got != nil {
 		t.Fatalf("single usable variant must disable the split, got %v", got)
@@ -77,9 +77,9 @@ func TestLoadWaveABVariants_TwoVariantsSnapshotEach(t *testing.T) {
 	defer db.Close()
 	vA, vB := uuid.New(), uuid.New()
 	snapA, snapB := uuid.New(), uuid.New()
-	rows := sqlmock.NewRows([]string{"id", "html_content", "split_percent"}).
-		AddRow(vA.String(), "<html>A</html>", 50).
-		AddRow(vB.String(), "<html>B</html>", 50)
+	rows := sqlmock.NewRows([]string{"id", "html_content", "split_percent", "subject"}).
+		AddRow(vA.String(), "<html>A</html>", 50, "Subject A").
+		AddRow(vB.String(), "<html>B</html>", 50, "")
 	mock.ExpectQuery(`FROM mailing_ab_variants`).WillReturnRows(rows)
 	// ensureContentSnapshot: hash-hit SELECT per variant
 	mock.ExpectQuery(`SELECT id FROM mailing_content_snapshots`).
@@ -97,5 +97,36 @@ func TestLoadWaveABVariants_TwoVariantsSnapshotEach(t *testing.T) {
 	seen := map[string]bool{got[0].SnapshotID.String(): true, got[1].SnapshotID.String(): true}
 	if !seen[snapA.String()] || !seen[snapB.String()] {
 		t.Fatalf("each variant must carry its own snapshot id")
+	}
+}
+
+// The package under test is subject + body: a recipient assigned to a variant mails that
+// variant's subject; a variant without one, and a campaign without a split, mail the campaign's.
+func TestWaveABSubject_FollowsAssignedVariant(t *testing.T) {
+	a := waveABVariant{CreativeID: uuid.MustParse("00000000-0000-0000-0000-00000000000a"), SplitPct: 50, Subject: "Subject A"}
+	b := waveABVariant{CreativeID: uuid.MustParse("00000000-0000-0000-0000-00000000000b"), SplitPct: 50}
+	vs := []waveABVariant{a, b}
+	sawA, sawBase := 0, 0
+	for i := 0; i < 2000; i++ {
+		id := uuid.New()
+		got := waveABSubject("Campaign subject", id, vs)
+		switch pickWaveABVariant(id, vs) {
+		case 0:
+			if got != "Subject A" {
+				t.Fatalf("variant A recipient got %q", got)
+			}
+			sawA++
+		default:
+			if got != "Campaign subject" {
+				t.Fatalf("variant with no subject must mail the campaign subject, got %q", got)
+			}
+			sawBase++
+		}
+	}
+	if sawA < 800 || sawBase < 800 {
+		t.Fatalf("both arms must be exercised: A=%d base=%d", sawA, sawBase)
+	}
+	if got := waveABSubject("Campaign subject", uuid.New(), nil); got != "Campaign subject" {
+		t.Fatalf("no split must leave the subject untouched, got %q", got)
 	}
 }
