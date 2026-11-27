@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"database/sql"
 	"strings"
 	"testing"
 
@@ -369,15 +370,20 @@ func TestPcqRepushUpsertClausePendingEO_Semantics(t *testing.T) {
 func TestBulkInsertSurvivors_RepushClauseByDeclaration(t *testing.T) {
 	cases := []struct {
 		declared   string
+		lane       string // agent_lane_modes repush_unpark ("" = no row)
 		wantUnpark bool
 	}{
-		{"pending_eo", true},
-		{"held", false},
-		{"ready", false},
-		{"", false},
+		{"pending_eo", "live", true},
+		{"pending_eo", "shadow", false}, // the DB switch is off -> nothing moves
+		{"pending_eo", "", false},       // no row -> off
+		{"held", "live", false},
+		{"ready", "live", false},
+		{"", "live", false},
 	}
 	for _, tc := range cases {
-		t.Run("declared="+tc.declared, func(t *testing.T) {
+		t.Run("declared="+tc.declared+"/lane="+tc.lane, func(t *testing.T) {
+			ResetLaneModeCache()
+			t.Cleanup(ResetLaneModeCache)
 			var got string
 			capture := sqlmock.QueryMatcherFunc(func(_, actual string) error {
 				got = actual
@@ -390,6 +396,14 @@ func TestBulkInsertSurvivors_RepushClauseByDeclaration(t *testing.T) {
 			defer db.Close()
 			ps := NewPartnerSlicer(db, nil, "test-bucket", nil, PartnerSlicerConfig{})
 			b := slicerTestBatch(tc.declared)
+			if tc.declared == "pending_eo" {
+				lq := mock.ExpectQuery(`SELECT mode FROM agent_lane_modes`)
+				if tc.lane == "" {
+					lq.WillReturnError(sql.ErrNoRows)
+				} else {
+					lq.WillReturnRows(sqlmock.NewRows([]string{"mode"}).AddRow(tc.lane))
+				}
+			}
 			mock.ExpectExec(`INSERT INTO partner_clean_queue`).WillReturnResult(sqlmock.NewResult(0, 1))
 			if _, err := ps.bulkInsertSurvivors(context.Background(), b,
 				[]partnerRawRecord{{Email: "a@example.com", MD5: "md5a", ISPFamily: "other"}}); err != nil {

@@ -59,4 +59,12 @@ var agentModeMigrations = []struct {
 		        'SES subject A/B split + hourly tilt (agents/stats/subject_ab.py, agents/seslane/stage.py): shadow = variant A only — READ by code',
 		        'seed', 'seeded 2026-11-27, shadow by default')
 		ON CONFLICT (org_id, lane) DO NOTHING`},
+	// Partner re-push un-park (brain #39343): live = a re-push in a batch declared pending_eo moves a still-held,
+	// never-EO'd, non-Gmail address to pending_eo (internal/worker/partner_slicer.go pcqRepushUpsertClausePendingEO).
+	// Seeded shadow: the held backlog is released only when the operator flips it.
+	{"agent_lane_modes_seed_repush_unpark_20261127", `INSERT INTO agent_lane_modes (org_id, lane, mode, description, updated_by, reason)
+		VALUES ('00000000-0000-0000-0000-000000000001'::uuid, 'repush_unpark', 'shadow',
+		        'partner re-push un-park: held + no EO result + not Gmail -> pending_eo when re-pushed in a pending_eo batch (internal/worker/partner_slicer.go) — READ by code',
+		        'seed', 'seeded 2026-11-27, shadow by default')
+		ON CONFLICT (org_id, lane) DO NOTHING`},
 }

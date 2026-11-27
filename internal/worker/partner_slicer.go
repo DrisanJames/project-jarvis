@@ -595,7 +595,7 @@ func (ps *PartnerSlicer) bulkInsertSurvivors(ctx context.Context, b *partnerBatc
 	}
 
 	upsert := pcqRepushUpsertClause
-	if landing == "pending_eo" {
+	if landing == "pending_eo" && LaneModeLive(ctx, ps.db, "", RepushUnparkLane) {
 		upsert = pcqRepushUpsertClausePendingEO
 	}
 	q := fmt.Sprintf(`
@@ -627,6 +627,10 @@ const pcqRepushUpsertClause = `
 		    END
 	`
 
+// RepushUnparkLane is the agent_lane_modes row that turns the pending_eo
+// re-push un-park on (live) or leaves it off (shadow / missing row).
+const RepushUnparkLane = "repush_unpark"
+
 // pcqRepushUpsertClausePendingEO is the re-push clause for a batch whose door
 // DECLARED landing_status=pending_eo (the SFTP Plus puller's __eo half: every
 // non-parked provider, on arrival). Identical to pcqRepushUpsertClause plus ONE
@@ -639,6 +643,11 @@ const pcqRepushUpsertClause = `
 // __held half), and this guard keeps a Gmail address parked even if it ever
 // arrives in a pending_eo batch. Undeclared batches (partner API door) keep the
 // original clause byte for byte.
+//
+// SWITCH: agent_lane_modes lane RepushUnparkLane ('repush_unpark'), seeded
+// shadow (cmd/server/agent_mode_migrations.go). Shadow = the original clause,
+// nothing moves; live = this clause for pending_eo-declared batches. Flip with
+// PUT /api/mailing/agents/modes/repush_unpark (X-Admin-Key) — no deploy.
 const pcqRepushUpsertClausePendingEO = `
 		ON CONFLICT (vertical, email_md5) DO UPDATE
 		SET last_pushed_at = now(),
