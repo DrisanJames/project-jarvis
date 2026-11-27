@@ -281,7 +281,7 @@ func (m *OfferSuppressionManager) IsSuppressedMD5(offerID, md5Hash string) (bool
 
 // HasBloom reports whether a Bloom filter is currently loaded for the offer.
 // Since 2026-11-26 a Bloom never replaces the DB set: planner and send worker
-// apply DB row OR Bloom hit (OFFER_SUPPRESSION_LEGACY_BLOOM=1 = the old shortcut).
+// apply DB row OR Bloom hit, in every mode (no switch restores the old shortcut).
 func (m *OfferSuppressionManager) HasBloom(offerID string) bool {
 	m.mu.RLock()
 	_, ok := m.filters[offerID]

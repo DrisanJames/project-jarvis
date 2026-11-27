@@ -10,8 +10,17 @@ import (
 // seed shadow + never overwriting a flip, and the slice wired AFTER the lane-mode
 // table it seeds into.
 func TestOfferSuppressionMigrations_ShapeAndWiring(t *testing.T) {
-	if len(offerSuppressionMigrations) != 3 {
-		t.Fatalf("want 2 tables + 1 seed, got %d", len(offerSuppressionMigrations))
+	if len(offerSuppressionMigrations) != 4 {
+		t.Fatalf("want 2 tables + 1 seed + policy table, got %d", len(offerSuppressionMigrations))
+	}
+	pol := offerSuppressionMigrations[3].sql
+	if kind, ident, _ := classifyMigrationStatement(pol); kind != migStmtCreateTable || ident != "mailing_offer_suppression_policy" {
+		t.Errorf("skip probe must classify the policy table, got %v %q", kind, ident)
+	}
+	for _, want := range []string{"DEFAULT 'report' CHECK (mode IN ('report','enforce'))", "PRIMARY KEY (org_id, offer_id)", "max_age_hours > 0"} {
+		if !strings.Contains(pol, want) {
+			t.Errorf("policy table lacks %q", want)
+		}
 	}
 	for _, m := range offerSuppressionMigrations {
 		if strings.Contains(m.sql, ";") {

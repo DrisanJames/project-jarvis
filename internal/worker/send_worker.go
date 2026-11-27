@@ -2186,8 +2186,9 @@ func (p *SendWorkerPool) processItem(item QueueItem) error {
 		}
 	}
 
-	// Offer-level suppression: DB row ALWAYS checked, Bloom hit also suppresses,
-	// advertiser domain list in block mode (offer_suppression_gate.go).
+	// Offer-level suppression (offer_suppression_gate.go): a DB row or Bloom hit
+	// skips in EVERY mode; the offer's DB policy (report | enforce) decides what
+	// a no_data / partial / stale offer and the advertiser domain list do.
 	if item.OfferID != uuid.Nil {
 		if skipOffer, why := p.offerSuppressedAtSend(ctx, item.OfferID, item.SubscriberID, item.Email); skipOffer {
 			atomic.AddInt64(&p.totalSkipped, 1)

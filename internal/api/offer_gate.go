@@ -37,7 +37,6 @@ import (
 	"net/http"
 	"os"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -323,35 +322,21 @@ func (s *PMTACampaignService) HandleAttachOffer(w http.ResponseWriter, r *http.R
 }
 
 // ---------------------------------------------------------------------------
-// Advertiser suppression COVERAGE gate (2026-11-26, brain #39180).
+// Advertiser suppression COVERAGE gate (2026-11-26, per-offer DB policy
+// 2026-11-27 — internal/worker/offer_suppression_gate.go owns the policy, the
+// verdict and the mode table; this file is the planner-side record + status).
 //
-// The deploy gate above makes sure a campaign HAS an offer; this one asks
-// whether that offer HAS advertiser suppression data, at plan time, for every
-// campaign planPMTAAudience plans. Mode comes from ONE predicate shared with
-// the send worker: worker.CurrentOfferSuppressionGateMode (off | report |
-// block; default report = log + counter + plan warning, mails as before).
-//
-// Verdicts:
-//   - no_data: 0 advertiser rows in mailing_offer_suppressions (our own
-//     reason='converted' ledger does not count — it is not the advertiser's
-//     file) and no Bloom loaded for the offer.
-//   - stale:   OFFER_SUPPRESSION_MAX_AGE_HOURS > 0 and the last refresh
-//     (nightly sync / scrub / cleanse import, whichever is newest) is older or
-//     unknown. Unset/0 = age is reported, never judged: there is no fitted
-//     model for this threshold — it is an advertiser-contract number the
-//     operator sets.
-//   - ok
-//
-// block refuses the plan for no_data/stale (the finalizer marks the campaign
-// failed with the reason). Status for /health.offer_suppression is in memory
-// per task (both ECS tasks keep their own).
+// An address with a suppression ROW is denied in every mode (the planner's
+// offerSuppSet). Coverage (no_data / partial / stale) is judged per offer:
+// report = plan warning + counter, mails; enforce = the plan is refused (and
+// the send worker skips that offer's queue items).
 // ---------------------------------------------------------------------------
 
 const (
-	offerCoverageOK      = "ok"
-	offerCoverageNoData  = "no_data"
-	offerCoverageStale   = "stale"
-	offerCoverageMaxAgeE = "OFFER_SUPPRESSION_MAX_AGE_HOURS"
+	offerCoverageOK      = worker.OfferCoverageOK
+	offerCoverageNoData  = worker.OfferCoverageNoData
+	offerCoverageStale   = worker.OfferCoverageStale
+	offerCoveragePartial = worker.OfferCoveragePartial
 
 	planWarnOfferSuppressionCoverage = "offer_suppression_coverage"
 )
@@ -361,6 +346,7 @@ type offerSuppressionCoverage struct {
 	OfferID         string                          `json:"offer_id"`
 	OfferName       string                          `json:"offer_name"`
 	Mode            worker.OfferSuppressionGateMode `json:"mode"`
+	PolicySource    string                          `json:"policy_source"`
 	Verdict         string                          `json:"verdict"`
 	Reason          string                          `json:"reason"`
 	Action          string                          `json:"action"`
@@ -379,82 +365,38 @@ type offerSuppressionCoverage struct {
 }
 
 func (c offerSuppressionCoverage) refuses() bool {
-	return c.Mode == worker.OfferGateBlock && (c.Verdict == offerCoverageNoData || c.Verdict == offerCoverageStale)
+	return c.Mode == worker.OfferGateBlock && c.Verdict != offerCoverageOK
 }
 
-func offerSuppressionMaxAgeHours() float64 {
-	v, err := strconv.ParseFloat(strings.TrimSpace(os.Getenv(offerCoverageMaxAgeE)), 64)
-	if err != nil || v < 0 {
-		return 0
-	}
-	return v
-}
-
-// evaluateOfferSuppressionCoverage is the pure verdict (unit-tested).
-func evaluateOfferSuppressionCoverage(c offerSuppressionCoverage, now time.Time) offerSuppressionCoverage {
-	c.CheckedAt = now
-	c.AgeHours = -1
-	if c.LastRefreshedAt != nil {
-		c.AgeHours = now.Sub(*c.LastRefreshedAt).Hours()
-	}
-	switch {
-	case c.AdvertiserRows == 0 && !c.Bloom:
-		c.Verdict = offerCoverageNoData
-		c.Reason = fmt.Sprintf("has NO advertiser suppression data (0 advertiser rows, no Bloom; %d own-conversion rows; source=%s)", c.TotalRows-c.AdvertiserRows, c.Source)
-	case c.MaxAgeHours > 0 && (c.AgeHours < 0 || c.AgeHours > c.MaxAgeHours):
-		c.Verdict = offerCoverageStale
-		if c.AgeHours < 0 {
-			c.Reason = fmt.Sprintf("advertiser suppression was never refreshed (limit %.0f h)", c.MaxAgeHours)
-		} else {
-			c.Reason = fmt.Sprintf("advertiser suppression is %.1f h old (limit %.0f h)", c.AgeHours, c.MaxAgeHours)
-		}
-	default:
-		c.Verdict = offerCoverageOK
-		c.Reason = fmt.Sprintf("%d advertiser rows, bloom=%t, age %.1f h", c.AdvertiserRows, c.Bloom, c.AgeHours)
-	}
-	return c
-}
-
-// loadOfferSuppressionCoverage reads the offer's refresh facts (one indexed
-// row read + one indexed MAX over mailing_optizmo_scrub_jobs, 0.24 ms measured
-// in prod 2026-11-26) and evaluates the verdict. Row counts come from the
+// loadOfferSuppressionCoverage reads the offer's facts (worker.LoadOfferCoverageFacts,
+// one indexed row read) and applies the ONE verdict. Row counts come from the
 // planner's own DB-set load (no second scan).
 func loadOfferSuppressionCoverage(ctx context.Context, db dbQuerier, offerID string, advertiserRows, totalRows int,
-	bloom bool, bloomElems uint64, mode worker.OfferSuppressionGateMode, now time.Time) (offerSuppressionCoverage, error) {
+	bloom bool, bloomElems uint64, pol worker.OfferSuppressionPolicy, now time.Time) (offerSuppressionCoverage, error) {
 	c := offerSuppressionCoverage{
-		OfferID: offerID, Mode: mode, AdvertiserRows: advertiserRows, TotalRows: totalRows,
-		Bloom: bloom, BloomElements: bloomElems, MaxAgeHours: offerSuppressionMaxAgeHours(),
+		OfferID: offerID, Mode: pol.Mode, PolicySource: pol.Source, AdvertiserRows: advertiserRows, TotalRows: totalRows,
+		Bloom: bloom, BloomElements: bloomElems, MaxAgeHours: pol.MaxAgeHours, CheckedAt: now, AgeHours: -1,
 	}
-	var link, syncErr string
-	var last sql.NullTime
-	err := db.QueryRowContext(ctx, `
-		SELECT COALESCE(o.name, ''), COALESCE(o.optizmo_link, ''), COALESCE(o.suppression_sync_enabled, FALSE),
-		       COALESCE(o.last_suppression_sync_error, ''),
-		       GREATEST(o.last_suppression_sync_at, o.optizmo_last_scrubbed_at,
-		                (SELECT MAX(j.completed_at) FROM mailing_optizmo_scrub_jobs j
-		                  WHERE j.offer_id = o.id AND j.status = 'completed'))
-		  FROM mailing_offers o WHERE o.id = $1`, offerID).Scan(&c.OfferName, &link, &c.SyncEnabled, &syncErr, &last)
+	f, err := worker.LoadOfferCoverageFacts(ctx, db, offerID)
 	if err != nil && err != sql.ErrNoRows {
-		c.Source = "unknown"
-		c.Verdict = "unknown"
+		c.Source, c.Verdict = "unknown", "unknown"
 		c.Reason = "coverage read failed: " + err.Error()
-		c.CheckedAt = now
 		return c, err
 	}
-	if last.Valid {
-		t := last.Time
-		c.LastRefreshedAt = &t
-	}
-	c.LastSyncError = syncErr
+	c.OfferName, c.SyncEnabled, c.LastSyncError, c.LastRefreshedAt = f.OfferName, f.SyncEnabled, f.LastSyncError, f.LastRefreshedAt
 	switch {
-	case extractScrubMAK(link) != "":
+	case extractScrubMAK(f.OptizmoLink) != "":
 		c.Source = "optizmo_link"
 	case advertiserRows > 0:
 		c.Source = "rows_only"
 	default:
 		c.Source = "none"
 	}
-	return evaluateOfferSuppressionCoverage(c, now), nil
+	c.Verdict, c.Reason, c.AgeHours = worker.EvaluateOfferCoverage(f, advertiserRows > 0 || bloom, pol.MaxAgeHours, now)
+	if c.Verdict == offerCoverageNoData {
+		c.Reason += fmt.Sprintf("; %d own-conversion rows; source=%s", totalRows-advertiserRows, c.Source)
+	}
+	return c, nil
 }
 
 // loadOfferSuppressionDomains reads the advertiser DOMAIN list for an offer
@@ -570,8 +512,7 @@ func OfferSuppressionStatus() map[string]interface{} {
 	if len(recent) > offerCoverageHealthMax {
 		recent = recent[:offerCoverageHealthMax]
 	}
-	out["mode_env"] = strings.TrimSpace(os.Getenv("OFFER_SUPPRESSION_GATE"))
-	out["max_age_hours"] = offerSuppressionMaxAgeHours()
+	out["policy"] = "per offer: mailing_offer_suppression_policy, default agent_lane_modes offer_suppression_gate (GET/PUT /api/mailing/agents/offer-suppression/policy)"
 	out["recent"] = recent
 	out["send_worker"] = worker.OfferSuppressionSendStatus()
 	if m := currentOfferSuppMgr.Load(); m != nil {

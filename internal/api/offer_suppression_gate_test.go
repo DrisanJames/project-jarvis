@@ -5,11 +5,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/ignite/sparkpost-monitor/internal/engine"
@@ -18,58 +18,41 @@ import (
 
 const gateTestOffer = "33333333-0000-0000-0000-000000000001"
 
-// --- coverage verdict (pure) ---
+// --- coverage record (planner side; the verdict itself is tested in worker) ---
 
-func TestEvaluateOfferSuppressionCoverage(t *testing.T) {
-	now := time.Date(2026, 11, 27, 6, 0, 0, 0, time.UTC)
-	old := now.Add(-72 * time.Hour)
-	recent := now.Add(-2 * time.Hour)
-
-	// West Capital HELOC (iwchelocv1) shape: 155 rows, all our own conversions.
-	c := evaluateOfferSuppressionCoverage(offerSuppressionCoverage{TotalRows: 155, AdvertiserRows: 0, Source: "none"}, now)
-	if c.Verdict != offerCoverageNoData {
-		t.Fatalf("conversion-only ledger is not advertiser data: %+v", c)
+func TestOfferSuppressionCoverage_Refuses(t *testing.T) {
+	for _, v := range []string{offerCoverageNoData, offerCoverageStale, offerCoveragePartial, "unknown"} {
+		if (offerSuppressionCoverage{Mode: worker.OfferGateReport, Verdict: v}).refuses() {
+			t.Fatalf("report never refuses (%s)", v)
+		}
+		if !(offerSuppressionCoverage{Mode: worker.OfferGateBlock, Verdict: v}).refuses() {
+			t.Fatalf("enforce refuses %s", v)
+		}
 	}
-	c = evaluateOfferSuppressionCoverage(offerSuppressionCoverage{AdvertiserRows: 0, Bloom: true}, now)
-	if c.Verdict != offerCoverageOK {
-		t.Fatalf("a loaded Bloom is advertiser data: %+v", c)
-	}
-	c = evaluateOfferSuppressionCoverage(offerSuppressionCoverage{AdvertiserRows: 10, LastRefreshedAt: &old}, now)
-	if c.Verdict != offerCoverageOK || c.AgeHours < 71 {
-		t.Fatalf("no max age configured → age reported, never judged: %+v", c)
-	}
-	c = evaluateOfferSuppressionCoverage(offerSuppressionCoverage{AdvertiserRows: 10, LastRefreshedAt: &old, MaxAgeHours: 24}, now)
-	if c.Verdict != offerCoverageStale {
-		t.Fatalf("72 h > 24 h → stale: %+v", c)
-	}
-	c = evaluateOfferSuppressionCoverage(offerSuppressionCoverage{AdvertiserRows: 10, MaxAgeHours: 24}, now)
-	if c.Verdict != offerCoverageStale || c.AgeHours != -1 {
-		t.Fatalf("never refreshed with a max age → stale: %+v", c)
-	}
-	c = evaluateOfferSuppressionCoverage(offerSuppressionCoverage{AdvertiserRows: 10, LastRefreshedAt: &recent, MaxAgeHours: 24}, now)
-	if c.Verdict != offerCoverageOK {
-		t.Fatalf("2 h < 24 h → ok: %+v", c)
-	}
-	if (offerSuppressionCoverage{Mode: worker.OfferGateReport, Verdict: offerCoverageNoData}).refuses() {
-		t.Fatal("report never refuses")
-	}
-	if !(offerSuppressionCoverage{Mode: worker.OfferGateBlock, Verdict: offerCoverageNoData}).refuses() {
-		t.Fatal("block refuses no_data")
+	if (offerSuppressionCoverage{Mode: worker.OfferGateBlock, Verdict: offerCoverageOK}).refuses() {
+		t.Fatal("enforce + ok mails")
 	}
 }
 
 // --- planner wiring ---
 
-// expectOfferGateReads queues the planner's offer-suppression reads in call
-// order: DB set → mode row → coverage row → domain list.
-func expectOfferGateReads(mock sqlmock.Sqlmock, modeRow string, dbRows *sqlmock.Rows, domains *sqlmock.Rows) {
+// expectOfferGateReads queues the planner's offer-suppression reads: DB set →
+// per-offer policy (policyMode "" = no row, then the lane row laneMode) →
+// coverage facts → domain list.
+func expectOfferGateReads(mock sqlmock.Sqlmock, policyMode, laneMode string, dbRows *sqlmock.Rows, advertiser bool, domains *sqlmock.Rows) {
 	mock.ExpectQuery(`SELECT subscriber_id::text, COALESCE\(reason, ''\) <> 'converted' FROM mailing_offer_suppressions WHERE offer_id = \$1`).
 		WithArgs(gateTestOffer).WillReturnRows(dbRows)
-	mock.ExpectQuery(`SELECT mode FROM agent_lane_modes`).
-		WillReturnRows(sqlmock.NewRows([]string{"mode"}).AddRow(modeRow))
-	mock.ExpectQuery(`FROM mailing_offers o WHERE o.id = \$1`).WithArgs(gateTestOffer).
-		WillReturnRows(sqlmock.NewRows([]string{"name", "link", "sync", "err", "last"}).
-			AddRow("West Capital HELOC (iwchelocv2)", "", false, "", nil))
+	pq := mock.ExpectQuery(`FROM mailing_offer_suppression_policy WHERE org_id`)
+	if policyMode == "" {
+		pq.WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(`SELECT mode FROM agent_lane_modes`).
+			WillReturnRows(sqlmock.NewRows([]string{"mode"}).AddRow(laneMode))
+	} else {
+		pq.WillReturnRows(sqlmock.NewRows([]string{"mode", "max"}).AddRow(policyMode, nil))
+	}
+	mock.ExpectQuery(`FROM mailing_offers o WHERE o.id = \$1::uuid`).WithArgs(gateTestOffer).
+		WillReturnRows(sqlmock.NewRows([]string{"name", "link", "sync", "err", "last", "failed", "prog", "adv", "dom"}).
+			AddRow("West Capital HELOC (iwchelocv2)", "", false, "", nil, nil, false, advertiser, false))
 	mock.ExpectQuery(`SELECT domain FROM mailing_offer_suppression_domains WHERE offer_id = \$1`).
 		WithArgs(gateTestOffer).WillReturnRows(domains)
 }
@@ -78,35 +61,37 @@ func offerGateTestInput() engine.PMTACampaignInput {
 	return engine.PMTACampaignInput{CampaignID: "cccccccc-1111-0000-0000-000000000001", OfferID: gateTestOffer}
 }
 
-// Block mode + an offer with NO advertiser data: the plan is refused with a
-// reason that names the offer and the way out.
-func TestPlanAudience_OfferGateBlockRefusesNoData(t *testing.T) {
+// Enforce (per-offer row) + an offer with NO advertiser data (West Capital
+// HELOC shape: only our own conversion rows): the plan is refused with a reason
+// that names the offer and the way out.
+func TestPlanAudience_OfferEnforceRefusesNoData(t *testing.T) {
+	for _, tc := range []struct{ policy, lane string }{{"enforce", "shadow"}, {"", "live"}} {
+		worker.ResetOfferSuppressionGateModeCache()
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		mock.MatchExpectationsInOrder(false)
+		expectOfferGateReads(mock, tc.policy, tc.lane,
+			sqlmock.NewRows([]string{"sid", "adv"}).AddRow("aaaaaaaa-0000-0000-0000-000000000001", false), false,
+			sqlmock.NewRows([]string{"domain"}))
+		_, planErr := planPMTAAudience(context.Background(), db, fcOrgID, offerGateTestInput(), pmtaNormalizedCampaign{}, NewSuppressionMatcher(), nil)
+		if planErr == nil || !strings.Contains(planErr.Error(), "offer suppression gate (block)") ||
+			!strings.Contains(planErr.Error(), "NO advertiser suppression data") || !strings.Contains(planErr.Error(), gateTestOffer) ||
+			!strings.Contains(planErr.Error(), "/api/mailing/agents/offer-suppression/policy/") {
+			t.Fatalf("policy=%q lane=%q: enforce must refuse a no-data offer with a clear reason, got: %v", tc.policy, tc.lane, planErr)
+		}
+		if OfferSuppressionStatus()["refused"].(int64) < 1 {
+			t.Fatal("refusal must be counted on /health")
+		}
+		db.Close()
+	}
 	worker.ResetOfferSuppressionGateModeCache()
-	t.Cleanup(worker.ResetOfferSuppressionGateModeCache)
-	db, mock, err := sqlmock.New()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	mock.MatchExpectationsInOrder(false)
-	expectOfferGateReads(mock, "live",
-		sqlmock.NewRows([]string{"sid", "adv"}).AddRow("aaaaaaaa-0000-0000-0000-000000000001", false),
-		sqlmock.NewRows([]string{"domain"}))
-
-	_, planErr := planPMTAAudience(context.Background(), db, fcOrgID, offerGateTestInput(), pmtaNormalizedCampaign{}, NewSuppressionMatcher(), nil)
-	if planErr == nil || !strings.Contains(planErr.Error(), "offer suppression gate (block)") ||
-		!strings.Contains(planErr.Error(), "NO advertiser suppression data") || !strings.Contains(planErr.Error(), gateTestOffer) {
-		t.Fatalf("block mode must refuse a no-data offer with a clear reason, got: %v", planErr)
-	}
-	st := OfferSuppressionStatus()
-	if st["refused"].(int64) < 1 {
-		t.Fatalf("refusal must be counted on /health: %+v", st)
-	}
 }
 
-// Negative control: the SAME offer in report mode is NOT refused — it is
-// recorded (verdict no_data, action mailed) and planning continues.
-func TestPlanAudience_OfferGateReportMailsAndRecords(t *testing.T) {
+// Negative control: the SAME offer with a per-offer report row — even with the
+// lane default live — is NOT refused; it is recorded (no_data, mailed).
+func TestPlanAudience_OfferReportRowOverridesLaneAndMails(t *testing.T) {
 	worker.ResetOfferSuppressionGateModeCache()
 	t.Cleanup(worker.ResetOfferSuppressionGateModeCache)
 	db, mock, err := sqlmock.New()
@@ -115,45 +100,24 @@ func TestPlanAudience_OfferGateReportMailsAndRecords(t *testing.T) {
 	}
 	defer db.Close()
 	mock.MatchExpectationsInOrder(false)
-	expectOfferGateReads(mock, "shadow", sqlmock.NewRows([]string{"sid", "adv"}), sqlmock.NewRows([]string{"domain"}))
+	expectOfferGateReads(mock, "report", "", sqlmock.NewRows([]string{"sid", "adv"}), false, sqlmock.NewRows([]string{"domain"}))
 
 	_, planErr := planPMTAAudience(context.Background(), db, fcOrgID, offerGateTestInput(), pmtaNormalizedCampaign{}, NewSuppressionMatcher(), nil)
 	if planErr != nil && strings.Contains(planErr.Error(), "offer suppression gate") {
-		t.Fatalf("report mode must never refuse: %v", planErr)
+		t.Fatalf("report must never refuse: %v", planErr)
 	}
 	offerCoverageStatus.mu.Lock()
 	got := offerCoverageStatus.recent[gateTestOffer]
 	offerCoverageStatus.mu.Unlock()
-	if got.Verdict != offerCoverageNoData || got.Action != "mailed" || got.Mode != worker.OfferGateReport {
-		t.Fatalf("report mode must record no_data/mailed, got %+v", got)
-	}
-}
-
-// Mode off (env kill switch): no mode, coverage or domain read at all.
-func TestPlanAudience_OfferGateOffReadsNothing(t *testing.T) {
-	t.Setenv("OFFER_SUPPRESSION_GATE", "off")
-	worker.ResetOfferSuppressionGateModeCache()
-	t.Cleanup(worker.ResetOfferSuppressionGateModeCache)
-	db, mock, err := sqlmock.New()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	mock.MatchExpectationsInOrder(false)
-	mock.ExpectQuery(`FROM mailing_offer_suppressions WHERE offer_id = \$1`).WithArgs(gateTestOffer).
-		WillReturnRows(sqlmock.NewRows([]string{"sid", "adv"}))
-	_, planErr := planPMTAAudience(context.Background(), db, fcOrgID, offerGateTestInput(), pmtaNormalizedCampaign{}, NewSuppressionMatcher(), nil)
-	if planErr != nil && strings.Contains(planErr.Error(), "offer suppression gate") {
-		t.Fatalf("off must never refuse: %v", planErr)
-	}
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatal(err)
+	if got.Verdict != offerCoverageNoData || got.Action != "mailed" || got.Mode != worker.OfferGateReport || got.PolicySource != "offer" {
+		t.Fatalf("report must record no_data/mailed from the offer row, got %+v", got)
 	}
 }
 
 // REGRESSION (brain #39180): with a Bloom loaded the planner used to skip the
-// DB set entirely. It must now read it (cleanse rows written after the Bloom).
+// DB set entirely. It must read it — and no env var brings the shortcut back.
 func TestPlanAudience_BloomOfferStillLoadsDBSet(t *testing.T) {
+	t.Setenv("OFFER_SUPPRESSION_LEGACY_BLOOM", "1")
 	t.Setenv("OFFER_SUPPRESSION_GATE", "off")
 	worker.ResetOfferSuppressionGateModeCache()
 	t.Cleanup(worker.ResetOfferSuppressionGateModeCache)
@@ -172,16 +136,6 @@ func TestPlanAudience_BloomOfferStillLoadsDBSet(t *testing.T) {
 	planPMTAAudience(context.Background(), db, fcOrgID, offerGateTestInput(), pmtaNormalizedCampaign{}, NewSuppressionMatcher(), nil, mgr)
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("a Bloom offer must still load its DB set: %v", err)
-	}
-
-	// Kill switch: the legacy shortcut skips the DB set again.
-	t.Setenv("OFFER_SUPPRESSION_LEGACY_BLOOM", "1")
-	db2, mock2, _ := sqlmock.New()
-	defer db2.Close()
-	mock2.MatchExpectationsInOrder(false)
-	planPMTAAudience(context.Background(), db2, fcOrgID, offerGateTestInput(), pmtaNormalizedCampaign{}, NewSuppressionMatcher(), nil, mgr)
-	if err := mock2.ExpectationsWereMet(); err != nil {
-		t.Fatal(err)
 	}
 }
 

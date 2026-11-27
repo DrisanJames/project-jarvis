@@ -71,6 +71,7 @@ func (s *AgentModeService) routes(r chi.Router) {
 	r.Get("/modes/{lane}", s.handleGet)
 	r.With(agentModeAdminOnly).Put("/modes/{lane}", s.handleSet)
 	s.touchCapRoutes(r) // POST /agents/touch-cap/apply|revert (agent_touch_cap.go), gated on the touch_cap lane row
+	s.offerPolicyRoutes(r) // GET/PUT /agents/offer-suppression/policy (offer_suppression_policy.go), per-offer report|enforce
 }
 
 // agentModeAdminOnly: the flag write needs X-Admin-Key; closed by default (no ADMIN_API_KEY = nobody), 403 otherwise —
