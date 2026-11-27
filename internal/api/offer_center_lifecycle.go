@@ -120,6 +120,10 @@ type CreateOfferRequest struct {
 	Payout               *float64 `json:"payout"`
 	PayoutType           string   `json:"payout_type"`
 	Status               string   `json:"status"`
+	// Optional (2026-11-27, offer catalogue import): empty = column left NULL,
+	// exactly as before these fields existed.
+	Category   string `json:"category"`
+	Advertiser string `json:"advertiser"`
 }
 
 type UpdateOfferRequest struct {
@@ -140,6 +144,9 @@ type UpdateOfferRequest struct {
 	Payout               *float64 `json:"payout,omitempty"`
 	PayoutType           *string  `json:"payout_type,omitempty"`
 	Status               *string  `json:"status,omitempty"`
+	// Optional (2026-11-27): absent = column untouched; "" = set NULL.
+	Category   *string `json:"category,omitempty"`
+	Advertiser *string `json:"advertiser,omitempty"`
 }
 
 type SubjectLineRecord struct {
@@ -727,8 +734,9 @@ func (och *OfferCenterHandlers) HandleCreateOffer(w http.ResponseWriter, r *http
 			(id, organization_id, vertical_id, brand_name, name, description,
 			 everflow_offer_id, everflow_creative_id, tracking_link_template, optizmo_link, offer_optout_link,
 			 web_property, landing_page_slug, landing_page_url, landing_page_html,
-			 original_html_creative, payout, payout_type, status, created_at, updated_at)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
+			 original_html_creative, payout, payout_type, status, created_at, updated_at,
+			 category, advertiser)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)`,
 		id, defaultOrgID,
 		ocNilIfEmpty(req.VerticalID), req.BrandName, req.Name, ocNilIfEmpty(req.Description),
 		ocNilIfEmpty(req.EverflowOfferID), ocNilIfEmpty(req.EverflowCreativeID),
@@ -736,7 +744,8 @@ func (och *OfferCenterHandlers) HandleCreateOffer(w http.ResponseWriter, r *http
 		ocNilIfEmpty(req.WebProperty), ocNilIfEmpty(req.LandingPageSlug),
 		ocNilIfEmpty(req.LandingPageURL), ocNilIfEmpty(req.LandingPageHTML),
 		ocNilIfEmpty(req.OriginalHTMLCreative), req.Payout, ocNilIfEmpty(req.PayoutType),
-		req.Status, now, now)
+		req.Status, now, now,
+		ocNilIfEmpty(req.Category), ocNilIfEmpty(req.Advertiser))
 	if err != nil {
 		if pgErr, ok := err.(*pq.Error); ok && pgErr.Code == "23505" {
 			respondError(w, http.StatusConflict, "An offer with these details already exists")
@@ -826,6 +835,8 @@ func (och *OfferCenterHandlers) HandleUpdateOffer(w http.ResponseWriter, r *http
 	addStr("original_html_creative", req.OriginalHTMLCreative, true)
 	addStr("payout_type", req.PayoutType, true)
 	addStr("status", req.Status, false)
+	addStr("category", req.Category, true)
+	addStr("advertiser", req.Advertiser, true)
 
 	if req.Payout != nil {
 		args = append(args, *req.Payout)
