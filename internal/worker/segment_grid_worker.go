@@ -518,8 +518,11 @@ type SegmentGridWorker struct {
 	// alert transport (nil = log only).
 	loadHoldStateFn func(ctx context.Context, ids []string) (map[string]gridHoldState, bool)
 	notifier        notify.Notifier
+	// applyHeldAddsFn: does a held shrink still merge its ADDS? Default reads
+	// agent_lane_modes SegmentGridHoldApplyAddsLane (seeded shadow = no).
+	applyHeldAddsFn func(ctx context.Context) bool
 
-	lastDailyDay    string    // UTC day of the last COMPLETED daily pass
+	lastDailyDay     string    // UTC day of the last COMPLETED daily pass
 	lastDailyAttempt time.Time // start of the last daily-pass attempt (cooldown)
 
 	// Env-configured schedule (segment_grid_schedule.go). sched.loc == nil is
@@ -553,6 +556,7 @@ func NewSegmentGridWorker(db *sql.DB, redisClient *redis.Client) *SegmentGridWor
 		return analytics.DiffGridSnapshots(cctx, event, windowDays, baseDt, todayDt)
 	}
 	w.mergeFn = w.mergeSegmentDelta
+	w.applyHeldAddsFn = func(ctx context.Context) bool { return LaneModeLive(ctx, w.db, "", SegmentGridHoldApplyAddsLane) }
 	w.snapExistsFn = w.snapshotRecorded
 	w.recordSnapFn = w.recordSnapshot
 	w.deleteSnapshotFn = analytics.DeleteGridSnapshot
@@ -677,6 +681,10 @@ type gridSegmentRow struct {
 // segmentGridForceSource is the refresh-request source that carries force
 // (api.SegmentRefreshForceSource writes it).
 const segmentGridForceSource = "ui-force"
+
+// SegmentGridHoldApplyAddsLane: agent_lane_modes row. live = a held shrink
+// still merges its adds; shadow / missing row = the segment stays frozen.
+const SegmentGridHoldApplyAddsLane = "segment_grid_hold_apply_adds"
 
 // enumerateGridSegments loads the active grid by name pattern and parses
 // conditions fail-closed. Unparseable rows are logged and left to the
@@ -1000,12 +1008,22 @@ func (w *SegmentGridWorker) buildSegments(ctx context.Context, need []gridSegmen
 		}
 	}
 	// holdShrink answers a refused DROP: the removes are held (the current
-	// membership is kept), the ADDS are still applied — a refused shrink
-	// must never block growth — and the streak advances; at the threshold
-	// the operator is alerted once. Returns true when the circuit opened.
+	// membership is kept) and the streak advances; at the threshold the
+	// operator is alerted once. The ADDS are merged ONLY when lane
+	// segment_grid_hold_apply_adds is live (review 2026-11-27 item 7: a frozen
+	// list keeps its exact membership after this deploy until the operator
+	// either flips that lane or runs the explicit catch-up — POST
+	// /api/mailing/segment-grid/refresh with segment_ids + force, source
+	// ui-force). Returns true when the circuit opened.
+	applyHeldAdds := w.applyHeldAddsFn != nil && w.applyHeldAddsFn(ctx)
 	holdShrink := func(spec gridSpec, source string, prior, projected int64, adds []gridMember, durMs func() int, deltaPct float64, reason string) bool {
 		applied := int64(0)
 		count := prior
+		heldAdds := 0
+		if len(adds) > 0 && !applyHeldAdds {
+			heldAdds = len(adds)
+			adds = nil
+		}
 		if len(adds) > 0 {
 			n, err := w.mergeFn(ctx, spec.ID, adds, nil)
 			if err != nil {
@@ -1023,6 +1041,10 @@ func (w *SegmentGridWorker) buildSegments(ctx context.Context, need []gridSegmen
 			streak = gridNextHoldStreak(holdState[spec.ID], projected)
 		}
 		msg := fmt.Sprintf("%s — removes held, adds applied +%d (members %d → %d); held pass %d", reason, applied, prior, count, streak)
+		if heldAdds > 0 {
+			msg = fmt.Sprintf("%s — membership FROZEN at %d (removes and %d candidate adds held; lane %s shadow; catch-up = operator force refresh); held pass %d",
+				reason, prior, heldAdds, SegmentGridHoldApplyAddsLane, streak)
+		}
 		w.ledgerUpsert(ctx, spec.ID, prior, source, "skipped_delta", durMs(), deltaPct, msg)
 		if count != prior {
 			w.ledgerSetHeldCount(ctx, spec.ID, count)

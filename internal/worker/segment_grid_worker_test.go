@@ -331,6 +331,8 @@ func TestRunDailyPass_DeltaSkipWritesLedgerRowAndNoSwap(t *testing.T) {
 		WillReturnResult(sqlmock.NewResult(0, 0))
 
 	w := NewSegmentGridWorker(db, nil)
+
+	w.applyHeldAddsFn = func(context.Context) bool { return true } // lane segment_grid_hold_apply_adds live
 	w.readerEnabledFn = func() bool { return true }
 	// New build resolves only 10k members — a -78% drop, the lake-gap shape.
 	subIDs := make([]string, 10000)

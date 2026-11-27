@@ -87,4 +87,12 @@ var agentModeMigrations = []struct {
 		released   INT NOT NULL DEFAULT 0 CHECK (released >= 0),
 		updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	)`},
+	// Segment grid held shrink (review 2026-11-27 item 7): live = a refused drop still merges its ADDS; shadow (seed) =
+	// the segment stays frozen at its current membership until the operator flips this or runs the explicit catch-up
+	// (force refresh, source ui-force). Read by internal/worker/segment_grid_worker.go holdShrink.
+	{"agent_lane_modes_seed_segment_grid_hold_apply_adds_20261127", `INSERT INTO agent_lane_modes (org_id, lane, mode, description, updated_by, reason)
+		VALUES ('00000000-0000-0000-0000-000000000001'::uuid, 'segment_grid_hold_apply_adds', 'shadow',
+		        'segment grid held shrink: live = merge the adds of a refused drop, shadow = frozen list keeps its membership until an operator force refresh (internal/worker/segment_grid_worker.go) — READ by code',
+		        'seed', 'seeded 2026-11-27, shadow by default')
+		ON CONFLICT (org_id, lane) DO NOTHING`},
 }

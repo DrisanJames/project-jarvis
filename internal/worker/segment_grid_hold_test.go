@@ -13,6 +13,7 @@ package worker
 
 import (
 	"context"
+	"database/sql"
 	"strings"
 	"sync"
 	"testing"
@@ -82,6 +83,7 @@ func TestBuildSegments_FullPathHeldDropMergesAddsRemovesNothing(t *testing.T) {
 	segID := uuid.New().String()
 	seg := mkGridSeg(segID, "AAD 30D Openers", "open", 30, "aadwd.com")
 	w := NewSegmentGridWorker(db, nil)
+	w.applyHeldAddsFn = func(context.Context) bool { return true } // lane segment_grid_hold_apply_adds live
 	ids := newFullHoldWorker(t, mock, w, "aadwd.com", 544)
 	w.loadHoldStateFn = func(ctx context.Context, x []string) (map[string]gridHoldState, bool) {
 		return map[string]gridHoldState{}, true
@@ -159,6 +161,7 @@ func TestBuildSegments_HoldStreakAlertsAtThreshold(t *testing.T) {
 	segID := uuid.New().String()
 	seg := mkGridSeg(segID, "HFC 30D Openers", "open", 30, "hfcl.net")
 	w := NewSegmentGridWorker(db, nil)
+	w.applyHeldAddsFn = func(context.Context) bool { return true } // lane segment_grid_hold_apply_adds live
 	newFullHoldWorker(t, mock, w, "hfcl.net", 790)
 	// Two prior held passes projecting 780 (within 10% of 790).
 	w.loadHoldStateFn = func(ctx context.Context, x []string) (map[string]gridHoldState, bool) {
@@ -203,6 +206,7 @@ func TestBuildSegments_HoldStreakResetsWhenProjectionMoves(t *testing.T) {
 	segID := uuid.New().String()
 	seg := mkGridSeg(segID, "HFC 30D Openers", "open", 30, "hfcl.net")
 	w := NewSegmentGridWorker(db, nil)
+	w.applyHeldAddsFn = func(context.Context) bool { return true } // lane segment_grid_hold_apply_adds live
 	newFullHoldWorker(t, mock, w, "hfcl.net", 790)
 	w.loadHoldStateFn = func(ctx context.Context, x []string) (map[string]gridHoldState, bool) {
 		return map[string]gridHoldState{segID: {streak: 2, projected: 3000}}, true // gap-shaped: moved
@@ -270,7 +274,8 @@ func TestBuildSegments_EmptyResultHoldsWithoutMerge(t *testing.T) {
 	segID := uuid.New().String()
 	seg := mkGridSeg(segID, "FTH 7D Openers", "open", 7, "firsttimebuyerhomeloan.com")
 	w := NewSegmentGridWorker(db, nil)
-	newFullHoldWorker(t, mock, w, "otherbrand.com", 50) // nothing for this brand
+	w.applyHeldAddsFn = func(context.Context) bool { return true } // lane segment_grid_hold_apply_adds live
+	newFullHoldWorker(t, mock, w, "otherbrand.com", 50)            // nothing for this brand
 	w.loadHoldStateFn = func(ctx context.Context, x []string) (map[string]gridHoldState, bool) {
 		return map[string]gridHoldState{}, true
 	}
@@ -304,6 +309,7 @@ func TestBuildSegments_HoldWithoutStreakColumnsStillAppliesAdds(t *testing.T) {
 	segID := uuid.New().String()
 	seg := mkGridSeg(segID, "YIH 30D Clickers", "click", 30, "yourinsurancehub.com")
 	w := NewSegmentGridWorker(db, nil)
+	w.applyHeldAddsFn = func(context.Context) bool { return true } // lane segment_grid_hold_apply_adds live
 	newFullHoldWorker(t, mock, w, "yourinsurancehub.com", 3865)
 	w.loadHoldStateFn = func(ctx context.Context, x []string) (map[string]gridHoldState, bool) { return nil, false }
 	merged := 0
@@ -481,7 +487,8 @@ func TestBuildSegments_UnforcedSiblingStillHeld(t *testing.T) {
 	segID := uuid.New().String()
 	seg := mkGridSeg(segID, "AAD 30D Openers", "open", 30, "aadwd.com")
 	w := NewSegmentGridWorker(db, nil)
-	newFullHoldWorker(t, mock, w, "aadwd.com", 3058) // swapFn fatals
+	w.applyHeldAddsFn = func(context.Context) bool { return true } // lane segment_grid_hold_apply_adds live
+	newFullHoldWorker(t, mock, w, "aadwd.com", 3058)               // swapFn fatals
 	w.mergeFn = func(ctx context.Context, segmentID string, adds []gridMember, removes []string) (int64, error) {
 		if len(removes) != 0 {
 			t.Fatalf("unforced hold removed %d", len(removes))
@@ -499,5 +506,60 @@ func TestBuildSegments_UnforcedSiblingStillHeld(t *testing.T) {
 	_, built, skipped, _ := w.buildSegments(context.Background(), []gridSegmentRow{seg}, ledger)
 	if built != 0 || skipped != 1 {
 		t.Fatalf("unforced drop must hold (built=%d skipped=%d)", built, skipped)
+	}
+}
+
+// Review 2026-11-27 item 7: with lane segment_grid_hold_apply_adds shadow (the
+// seeded default) a frozen list keeps its EXACT membership on a scheduled
+// refresh — no merge, no remove, no swap, no count change — and the held
+// pass is still ledgered, streaked and (at threshold) alerted.
+func TestBuildSegments_FrozenListUnchangedWhenAddsLaneShadow(t *testing.T) {
+	for _, lane := range []string{"shadow", "no row"} {
+		t.Run(lane, func(t *testing.T) {
+			resetGridState()
+			ResetLaneModeCache()
+			t.Cleanup(ResetLaneModeCache)
+			db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+			if err != nil {
+				t.Fatalf("sqlmock: %v", err)
+			}
+			defer db.Close()
+			mock.MatchExpectationsInOrder(false)
+			lq := mock.ExpectQuery(`SELECT mode FROM agent_lane_modes`)
+			if lane == "no row" {
+				lq.WillReturnError(sql.ErrNoRows)
+			} else {
+				lq.WillReturnRows(sqlmock.NewRows([]string{"mode"}).AddRow("shadow"))
+			}
+			segID := uuid.New().String()
+			seg := mkGridSeg(segID, "AAD 30D Openers", "open", 30, "aadwd.com")
+			w := NewSegmentGridWorker(db, nil) // default applyHeldAddsFn reads the lane row
+			newFullHoldWorker(t, mock, w, "aadwd.com", 544)
+			w.loadHoldStateFn = func(ctx context.Context, x []string) (map[string]gridHoldState, bool) {
+				return map[string]gridHoldState{segID: {streak: 2, projected: 544}}, true
+			}
+			w.mergeFn = func(ctx context.Context, segmentID string, adds []gridMember, removes []string) (int64, error) {
+				t.Fatal("a frozen list must not be merged while the adds lane is shadow")
+				return 0, nil
+			}
+			cap := &gridAlertCapture{}
+			w.SetNotifier(cap)
+			expectLedgerTriple(mock, segmentGridLedgerSourceFull, "skipped_delta", false)
+			mock.ExpectExec(`SET guard_hold_streak = \$2`).WithArgs(segID, 3, int64(544)).WillReturnResult(sqlmock.NewResult(0, 1))
+			ledger := map[string]gridLedgerRow{segID: {count: 45341, builtAt: nullTimeSQL(time.Now().Add(-57 * 24 * time.Hour)), status: "skipped_delta"}}
+			trip, built, skipped, failed := w.buildSegments(context.Background(), []gridSegmentRow{seg}, ledger)
+			if trip || built != 0 || skipped != 1 || failed != 0 {
+				t.Fatalf("trip=%v built=%d skipped=%d failed=%d", trip, built, skipped, failed)
+			}
+			if ledger[segID].count != 45341 {
+				t.Fatalf("membership count must stay 45341, got %d", ledger[segID].count)
+			}
+			if len(cap.sent) != 1 {
+				t.Fatalf("held pass 3 must alert the operator once, got %d", len(cap.sent))
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatalf("no SET subscriber_count may be written: %v", err)
+			}
+		})
 	}
 }

@@ -221,6 +221,8 @@ func TestBuildSegments_MajorityRemovalDiffRefused(t *testing.T) {
 	yesterday := time.Now().UTC().AddDate(0, 0, -1).Format("2006-01-02")
 
 	w := NewSegmentGridWorker(db, nil)
+
+	w.applyHeldAddsFn = func(context.Context) bool { return true } // lane segment_grid_hold_apply_adds live
 	stubDeltaSeams(w, map[string]gridDeltaState{segID: {
 		snapshotDt: yesterday, fullBuiltAt: nullTimeSQL(time.Now().UTC().Add(-24 * time.Hour)),
 	}})
