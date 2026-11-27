@@ -30,6 +30,7 @@ package analytics
 import (
 	"context"
 	"fmt"
+	"os"
 	"strconv"
 	"time"
 )
@@ -83,13 +84,40 @@ func buildGridPairsSelect(event, fromDt, toDt string, fromEpochMs int64) (string
 	if fromEpochMs <= 0 {
 		return "", fmt.Errorf("invalid fromEpochMs %d", fromEpochMs)
 	}
-	return "SELECT subscriber_id, brand FROM " + lakeTable +
+	if gridApexBrandDisabled() {
+		return "SELECT subscriber_id, brand FROM " + lakeTable +
+			" WHERE event_type = " + sqlStr(event) +
+			" AND source IN ('app','ses')" +
+			" AND dt BETWEEN " + sqlStr(fromDt) + " AND " + sqlStr(toDt) +
+			" AND event_epoch_ms >= " + strconv.FormatInt(fromEpochMs, 10) +
+			" AND subscriber_id <> ''" +
+			" GROUP BY subscriber_id, brand", nil
+	}
+	// brand is folded to its apex. The app (pixel) rows for subdomain lanes
+	// carry the FULL sending host as brand ('pg.aadwd.com', 'gm.aadwd.com',
+	// 'aa.discountblog.com'), while SES rows and the grid key on the apex —
+	// so every nx / gm. / mk. lane opener was invisible to the grid. Measured
+	// 2026-11-26, 30D openers, lake exact-brand → apex-folded vs an
+	// independent Postgres count: AAD 544 → 3,058 (PG 2,966), HFC 790 →
+	// 3,116 (PG 3,061); estate-wide DB 82,733 → 129,939, QF 41,060 → 88,343.
+	// All 27 apexes are two labels, so the last two labels ARE the apex.
+	return "SELECT subscriber_id, " + gridApexExpr + " AS brand FROM " + lakeTable +
 		" WHERE event_type = " + sqlStr(event) +
 		" AND source IN ('app','ses')" +
 		" AND dt BETWEEN " + sqlStr(fromDt) + " AND " + sqlStr(toDt) +
 		" AND event_epoch_ms >= " + strconv.FormatInt(fromEpochMs, 10) +
 		" AND subscriber_id <> ''" +
-		" GROUP BY subscriber_id, brand", nil
+		" AND " + gridApexExpr + " <> ''" +
+		" GROUP BY 1, 2", nil
+}
+
+// gridApexExpr folds a lake brand ('pg.aadwd.com', 'aadwd.com') to its apex.
+const gridApexExpr = `COALESCE(regexp_extract(lower(brand), '[a-z0-9-]+\.[a-z0-9-]+$'), '')`
+
+// gridApexBrandDisabled is the kill switch for the apex fold
+// (DISABLE_SEGMENT_GRID_APEX_BRAND=true restores the exact-brand read).
+func gridApexBrandDisabled() bool {
+	return os.Getenv("DISABLE_SEGMENT_GRID_APEX_BRAND") == "true"
 }
 
 // BuildEngagementGridBucket returns the distinct (subscriber_id, brand)

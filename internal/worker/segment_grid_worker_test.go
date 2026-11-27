@@ -316,6 +316,11 @@ func TestRunDailyPass_DeltaSkipWritesLedgerRowAndNoSwap(t *testing.T) {
 		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), segmentGridLedgerSourceFull, "skipped_delta",
 			sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg()).
 		WillReturnResult(sqlmock.NewResult(0, 1))
+	// The ledger count follows the merged membership (the next guard must
+	// compare against what is really there); last_built_at is not advanced.
+	mock.ExpectExec(`UPDATE mailing_segment_build_ledger SET subscriber_count = \$2`).
+		WithArgs(segID, int64(46484+1200)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	mock.ExpectExec(`INSERT INTO mailing_worker_heartbeats`).
 		WithArgs("segment_grid", "ok", sqlmock.AnyArg(), sqlmock.AnyArg()).
@@ -350,9 +355,25 @@ func TestRunDailyPass_DeltaSkipWritesLedgerRowAndNoSwap(t *testing.T) {
 		t.Fatal("delta-guard skip must never swap members")
 		return nil
 	}
+	w.loadHoldStateFn = func(ctx context.Context, ids []string) (map[string]gridHoldState, bool) { return nil, false }
+	// 2026-11-26: a refused DROP holds the removes but still MERGES the new
+	// members in (ON CONFLICT no-op for those already held) — never a swap,
+	// never a remove.
+	var mergedAdds []gridMember
+	var mergedRemoves []string
+	w.mergeFn = func(ctx context.Context, segmentID string, adds []gridMember, removes []string) (int64, error) {
+		mergedAdds, mergedRemoves = adds, removes
+		return 46484 + 1200, nil // 1,200 of the 10k were not yet members
+	}
 
 	w.runDailyPass(context.Background())
 
+	if len(mergedAdds) != len(subIDs) {
+		t.Fatalf("held drop must still merge the new set's members, got %d adds", len(mergedAdds))
+	}
+	if len(mergedRemoves) != 0 {
+		t.Fatalf("held drop must remove NOTHING, got %d removes", len(mergedRemoves))
+	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("delta skip must write its ledger row: %v", err)
 	}

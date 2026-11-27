@@ -1243,6 +1243,8 @@ func main() {
 			// opens after consecutive failures instead of grinding a
 			// browned-out primary. Kill: DISABLE_SEGMENT_GRID_WORKER=true.
 			segmentGrid := worker.NewSegmentGridWorker(mailingDB, redisClient)
+			// Held-shrink alert (a drop the guard holds 3 passes running).
+			segmentGrid.SetNotifier(notify.SlackChannelFromEnv("SLACK_SEGMENT_ALERT_CHANNEL", "#worker-stall"))
 			go segmentGrid.Start(ctx)
 			log.Printf("Segment grid worker started (daily 05:30 UTC grid build + on-demand refresh queue; kill: DISABLE_SEGMENT_GRID_WORKER)")
 
@@ -4536,6 +4538,11 @@ func runStartupMigrations(db *sql.DB) {
 		{"aug21_seg_grid_snapshots", worker.SegmentGridSnapshotsDDL},
 		{"aug21_seg_grid_ledger_full_built_at", worker.SegmentGridLedgerFullBuiltAtDDL},
 		{"aug21_seg_grid_ledger_snapshot_dt", worker.SegmentGridLedgerSnapshotDtDDL},
+		// Held-shrink streak (2026-11-26): nullable, no default = instant.
+		// Absent → the grid still applies adds on a held drop; only the
+		// streak/alert is off.
+		{"nov26_seg_grid_ledger_hold_streak", worker.SegmentGridLedgerHoldStreakDDL},
+		{"nov26_seg_grid_ledger_hold_projected", worker.SegmentGridLedgerHoldProjectedDDL},
 		{"aug21_seg_grid_delta_lock_timeout_reset", worker.SegmentGridLockTimeoutResetDDL},
 		{"aug20_kumo_warmup_requests", api.KumoWarmupRequestsDDL},
 		{"aug20_kumo_warmup_requests_idx", api.KumoWarmupRequestsIndexDDL},

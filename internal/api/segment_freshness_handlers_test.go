@@ -309,3 +309,50 @@ func TestHandleSegmentRefreshRequest_OrgScoped(t *testing.T) {
 		t.Fatalf("foreign segment must be skipped with the org reason, got %+v", resp.Skipped)
 	}
 }
+
+// force:true queues the request with the force source the grid worker honours.
+func TestHandleSegmentRefreshRequest_ForceQueuesForceSource(t *testing.T) {
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	if err != nil {
+		t.Fatalf("sqlmock: %v", err)
+	}
+	defer db.Close()
+	svc := NewSegmentFreshnessService(db)
+
+	segID := uuid.New().String()
+	mock.ExpectQuery(`FROM mailing_segments`).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "name", "status"}).
+			AddRow(segID, "YIH 30D Clickers", "active"))
+	mock.ExpectExec(`INSERT INTO mailing_segment_refresh_requests`).
+		WithArgs(sqlmock.AnyArg(), segID, sqlmock.AnyArg(), SegmentRefreshForceSource).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	body := `{"segment_ids":["` + segID + `"],"force":true}`
+	req := httptest.NewRequest(http.MethodPost, "/segments/refresh", strings.NewReader(body))
+	req.Header.Set("X-Organization-ID", uuid.New().String())
+	rec := httptest.NewRecorder()
+	newFreshnessRouter(svc).ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("force must insert with source %q: %v", SegmentRefreshForceSource, err)
+	}
+}
+
+// Negative control: force is never fanned out to a whole family.
+func TestHandleSegmentRefreshRequest_ForceRejectsFamily(t *testing.T) {
+	db, _, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock: %v", err)
+	}
+	defer db.Close()
+	svc := NewSegmentFreshnessService(db)
+	req := httptest.NewRequest(http.MethodPost, "/segments/refresh", strings.NewReader(`{"family":"AAD","force":true}`))
+	req.Header.Set("X-Organization-ID", uuid.New().String())
+	rec := httptest.NewRecorder()
+	newFreshnessRouter(svc).ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("force+family must 400, got %d", rec.Code)
+	}
+}

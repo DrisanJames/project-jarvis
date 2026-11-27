@@ -44,7 +44,9 @@ func TestBuildGridSnapshotUnloadSQL_Shape(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !strings.HasPrefix(sql, "UNLOAD (SELECT subscriber_id, brand FROM email_events") {
+	// The snapshot carries the SAME apex-folded pairs as the bucket read, so
+	// a diff never compares folded against unfolded brands within one build.
+	if !strings.HasPrefix(sql, "UNLOAD (SELECT subscriber_id, "+gridApexExpr+" AS brand FROM email_events") {
 		t.Fatalf("bad UNLOAD prefix: %s", sql)
 	}
 	if !strings.Contains(sql, "TO 's3://lake/segment_snapshots/event=open/window_days=30/dt=2026-08-21/'") {

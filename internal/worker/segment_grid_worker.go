@@ -85,6 +85,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ignite/sparkpost-monitor/internal/analytics"
+	"github.com/ignite/sparkpost-monitor/internal/notify"
 	"github.com/ignite/sparkpost-monitor/internal/pkg/distlock"
 	"github.com/lib/pq"
 	"github.com/redis/go-redis/v9"
@@ -123,6 +124,29 @@ const (
 	segmentGridMaxDropPct   = 50.0
 	segmentGridMaxGrowthPct = 500.0
 	segmentGridMinGuardSize = 200
+
+	// Held-shrink escalation (2026-11-26, operator: "this process may be
+	// clipping my openers and growth"). A refused DROP holds the removes but
+	// still applies the adds (the lake can under-count, it cannot invent an
+	// engagement — an add is always a real engager). When the projected size
+	// stays put for segmentGridHoldAlertStreak consecutive passes the shrink
+	// is no longer a transient lake gap: one operator alert fires (and again
+	// every segmentGridHoldRealertEvery passes while it persists) so a held
+	// segment can never sit frozen silently — AAD/HFC 30D Openers were held
+	// 57 days, YIH 30D Clickers 49, with no signal anywhere.
+	//
+	// N=3 from the snapshot history (segment_grid_snapshots 2026-11-01..26):
+	// no brand bucket of ≥1k pairs in a 30D/60D window moved more than -25%
+	// in one day (0 of ~2,500 day-pairs), and a lake gap (late Firehose/Glue
+	// partition) is repaired within the next pass, so the same projection
+	// three passes running is a real change, not noise.
+	segmentGridHoldAlertStreak  = 3
+	segmentGridHoldRealertEvery = 7
+	// Two projections are "the same" when within this fraction of each other
+	// (or segmentGridHoldSameAbs members, for tiny cells) — a genuinely
+	// shrunken segment drifts a little every day; a gap does not repeat.
+	segmentGridHoldSameFrac = 0.10
+	segmentGridHoldSameAbs  = 25
 
 	// segmentGridResolveTimeoutMs bounds the one-per-pass subscriber resolve
 	// hash join (sidecar parity: --db-timeout-ms default 900000).
@@ -363,6 +387,52 @@ func gridDeltaGuardTrips(curN, newN int64, maxDropPct, maxGrowthPct float64, min
 	return false
 }
 
+// gridDropTrips reports whether the guard trips on the DROP arm. Only a drop
+// is answered with hold-removes/apply-adds: the growth arm (gross inflation)
+// still refuses the whole build, because there the NEW set is the suspect.
+func gridDropTrips(curN, newN int64, maxDropPct float64, minGuardSize int64) bool {
+	if curN < minGuardSize || curN <= 0 {
+		return false
+	}
+	return float64(newN-curN)/float64(curN)*100.0 < -maxDropPct
+}
+
+// gridHoldState is the per-segment held-shrink streak carried on the ledger
+// (guard_hold_streak / guard_hold_projected).
+type gridHoldState struct {
+	streak    int
+	projected int64
+}
+
+// gridNextHoldStreak advances the streak: +1 when this pass projects the same
+// size as the last held pass, else a fresh streak of 1.
+func gridNextHoldStreak(prev gridHoldState, projected int64) int {
+	if prev.streak <= 0 {
+		return 1
+	}
+	diff := projected - prev.projected
+	if diff < 0 {
+		diff = -diff
+	}
+	base := prev.projected
+	if base < 1 {
+		base = 1
+	}
+	if diff <= segmentGridHoldSameAbs || float64(diff) <= float64(base)*segmentGridHoldSameFrac {
+		return prev.streak + 1
+	}
+	return 1
+}
+
+// gridHoldAlertDue: the first alert at the threshold, then a reminder every
+// segmentGridHoldRealertEvery passes while the hold persists.
+func gridHoldAlertDue(streak int) bool {
+	if streak < segmentGridHoldAlertStreak {
+		return false
+	}
+	return (streak-segmentGridHoldAlertStreak)%segmentGridHoldRealertEvery == 0
+}
+
 // ---------------------------------------------------------------------------
 // Worker status (read by GET /api/mailing/segments/freshness)
 // ---------------------------------------------------------------------------
@@ -443,7 +513,13 @@ type SegmentGridWorker struct {
 	pruneFn          func(ctx context.Context, event string, windowDays int, todayDt string)
 	loadDeltaStateFn func(ctx context.Context, ids []string) (map[string]gridDeltaState, bool)
 
-	lastDailyDay     string    // UTC day of the last COMPLETED daily pass
+	// Held-shrink escalation seams: the streak read (degrades to "no
+	// streak tracking" when the ledger columns are absent) and the operator
+	// alert transport (nil = log only).
+	loadHoldStateFn func(ctx context.Context, ids []string) (map[string]gridHoldState, bool)
+	notifier        notify.Notifier
+
+	lastDailyDay    string    // UTC day of the last COMPLETED daily pass
 	lastDailyAttempt time.Time // start of the last daily-pass attempt (cooldown)
 
 	// Env-configured schedule (segment_grid_schedule.go). sched.loc == nil is
@@ -482,10 +558,15 @@ func NewSegmentGridWorker(db *sql.DB, redisClient *redis.Client) *SegmentGridWor
 	w.deleteSnapshotFn = analytics.DeleteGridSnapshot
 	w.pruneFn = w.pruneSnapshotsDefault
 	w.loadDeltaStateFn = w.loadDeltaState
+	w.loadHoldStateFn = w.loadHoldState
 	w.sched = loadGridSchedule(os.Getenv)
 	w.priorityFn = w.loadCampaignSegmentIDs
 	return w
 }
+
+// SetNotifier wires the operator alert transport for held shrinks
+// (cmd/server/main.go). Unset = the alert is logged only.
+func (w *SegmentGridWorker) SetNotifier(n notify.Notifier) { w.notifier = n }
 
 // Start runs the tick loop until ctx is cancelled. Call as `go w.Start(ctx)`
 // from cmd/server/main.go behind dbReachable.
@@ -587,7 +668,15 @@ func (w *SegmentGridWorker) dailyDue() bool {
 type gridSegmentRow struct {
 	spec  gridSpec
 	orgID string
+	// force: an operator-approved catch-up (refresh request source
+	// segmentGridForceSource) — one FULL rebuild that skips the drop/growth
+	// guards. The empty rail still holds: a catch-up never wipes to zero.
+	force bool
 }
+
+// segmentGridForceSource is the refresh-request source that carries force
+// (api.SegmentRefreshForceSource writes it).
+const segmentGridForceSource = "ui-force"
 
 // enumerateGridSegments loads the active grid by name pattern and parses
 // conditions fail-closed. Unparseable rows are logged and left to the
@@ -842,10 +931,16 @@ func (w *SegmentGridWorker) buildSegments(ctx context.Context, need []gridSegmen
 		why    string
 	}
 	paths := make(map[string]segPath, len(need))
+	forced := make(map[string]bool, len(need))
 	for _, s := range need {
+		if s.force {
+			forced[s.spec.ID] = true
+		}
 		p := segPath{source: segmentGridLedgerSourceFull}
 		st := deltaState[s.spec.ID]
 		switch {
+		case s.force:
+			p.why = "operator force — one full rebuild, size guards skipped"
 		case !deltaOn:
 			p.why = "delta unavailable"
 		case st.snapshotDt == "":
@@ -882,6 +977,70 @@ func (w *SegmentGridWorker) buildSegments(ctx context.Context, need []gridSegmen
 		w.ledgerUpsert(ctx, segID, ledgerCountOf(ledger, segID), srcOf(segID), "error", 0, 0, msg)
 		log.Printf("[SegmentGrid] %q failed: %s", name, msg)
 		return consecFails >= segmentGridCircuitLimit
+	}
+
+	// Held-shrink streaks (ledger-carried; absent columns = no tracking).
+	holdIDs := make([]string, len(need))
+	for i, s := range need {
+		holdIDs[i] = s.spec.ID
+	}
+	var holdState map[string]gridHoldState
+	holdOK := false
+	if w.loadHoldStateFn != nil {
+		holdState, holdOK = w.loadHoldStateFn(ctx, holdIDs)
+	}
+	if holdState == nil {
+		holdState = map[string]gridHoldState{}
+	}
+	// clearHold resets a segment's streak after an 'ok' build.
+	clearHold := func(segID string) {
+		if holdOK && holdState[segID].streak > 0 {
+			w.ledgerStampHold(ctx, segID, 0, 0)
+			delete(holdState, segID)
+		}
+	}
+	// holdShrink answers a refused DROP: the removes are held (the current
+	// membership is kept), the ADDS are still applied — a refused shrink
+	// must never block growth — and the streak advances; at the threshold
+	// the operator is alerted once. Returns true when the circuit opened.
+	holdShrink := func(spec gridSpec, source string, prior, projected int64, adds []gridMember, durMs func() int, deltaPct float64, reason string) bool {
+		applied := int64(0)
+		count := prior
+		if len(adds) > 0 {
+			n, err := w.mergeFn(ctx, spec.ID, adds, nil)
+			if err != nil {
+				return fail(spec.ID, spec.Name, "held-shrink adds merge: "+err.Error())
+			}
+			count = n
+			if n > prior {
+				applied = n - prior
+			}
+		}
+		skipped++
+		consecFails = 0
+		streak := 0
+		if holdOK {
+			streak = gridNextHoldStreak(holdState[spec.ID], projected)
+		}
+		msg := fmt.Sprintf("%s — removes held, adds applied +%d (members %d → %d); held pass %d", reason, applied, prior, count, streak)
+		w.ledgerUpsert(ctx, spec.ID, prior, source, "skipped_delta", durMs(), deltaPct, msg)
+		if count != prior {
+			w.ledgerSetHeldCount(ctx, spec.ID, count)
+			if lr, ok := ledger[spec.ID]; ok {
+				lr.count = count
+				ledger[spec.ID] = lr
+			}
+		}
+		if holdOK {
+			w.ledgerStampHold(ctx, spec.ID, streak, projected)
+			holdState[spec.ID] = gridHoldState{streak: streak, projected: projected}
+			if gridHoldAlertDue(streak) {
+				w.alertHeldShrink(spec, ledger[spec.ID].builtAt, count, projected, streak, reason)
+			}
+		}
+		log.Printf("[SegmentGrid] %q HOLD: %s; +%d adds applied, %d → %d (projected %d, held pass %d)",
+			spec.Name, reason, applied, prior, count, projected, streak)
+		return false
 	}
 
 	// ---- Snapshot phase: UNLOAD today's snapshot per needed bucket --------
@@ -1196,25 +1355,32 @@ func (w *SegmentGridWorker) buildSegments(ctx context.Context, need []gridSegmen
 				consecFails = 0
 				w.ledgerUpsert(ctx, spec.ID, prior, p.source, "ok", durMs(), 0, "")
 				w.ledgerStampDeltaState(ctx, spec.ID, p.source, todayDt)
+				clearHold(spec.ID)
 				ledger[spec.ID] = gridLedgerRow{count: prior, builtAt: sql.NullTime{Time: time.Now().UTC(), Valid: true}, status: "ok", updatedAt: time.Now().UTC()}
 				log.Printf("[SegmentGrid] %q delta: no change (%d members) in %dms", spec.Name, prior, durMs())
 				continue
 			case prior >= segmentGridMinGuardSize && float64(remN) > float64(prior)*segmentGridMaxDropPct/100.0:
 				// The directional guard applied to the diff itself: a diff
 				// that would remove the majority of a big segment is the
-				// lake-gap / lost-snapshot signature, refused the same way.
-				skipped++
-				consecFails = 0
-				w.ledgerUpsert(ctx, spec.ID, prior, p.source, "skipped_delta", durMs(), deltaPct,
-					fmt.Sprintf("diff guard: %d removes against %d members (drop limit -%.0f%%)", remN, prior, segmentGridMaxDropPct))
-				log.Printf("[SegmentGrid] %q SKIP(diff): %d removes vs %d members", spec.Name, remN, prior)
+				// lake-gap / lost-snapshot signature — the REMOVES are
+				// refused; the adds still land. The delta base is NOT
+				// advanced, so the held removes are re-diffed next pass.
+				if holdShrink(spec, p.source, prior, projected, members, durMs, deltaPct,
+					fmt.Sprintf("diff guard: %d removes against %d members (drop limit -%.0f%%)", remN, prior, segmentGridMaxDropPct)) {
+					return true, built, skipped, failed
+				}
 				continue
 			case projected == 0 && prior > 0:
-				skipped++
-				consecFails = 0
-				w.ledgerUpsert(ctx, spec.ID, prior, p.source, "skipped_delta", durMs(), deltaPct,
-					fmt.Sprintf("empty result — refusing to wipe %d members via delta", prior))
-				log.Printf("[SegmentGrid] %q SKIP(empty-delta): %d → 0", spec.Name, prior)
+				if holdShrink(spec, p.source, prior, projected, nil, durMs, deltaPct,
+					fmt.Sprintf("empty result — refusing to wipe %d members via delta", prior)) {
+					return true, built, skipped, failed
+				}
+				continue
+			case gridDropTrips(prior, projected, segmentGridMaxDropPct, segmentGridMinGuardSize):
+				if holdShrink(spec, p.source, prior, projected, members, durMs, deltaPct,
+					fmt.Sprintf("delta guard: %d → %d (%+.1f%%; drop limit -%.0f%%)", prior, projected, deltaPct, segmentGridMaxDropPct)) {
+					return true, built, skipped, failed
+				}
 				continue
 			case gridDeltaGuardTrips(prior, projected, segmentGridMaxDropPct, segmentGridMaxGrowthPct, segmentGridMinGuardSize):
 				skipped++
@@ -1242,6 +1408,7 @@ func (w *SegmentGridWorker) buildSegments(ctx context.Context, need []gridSegmen
 			}
 			w.ledgerUpsert(ctx, spec.ID, count, p.source, "ok", durMs(), finalPct, "")
 			w.ledgerStampDeltaState(ctx, spec.ID, p.source, todayDt)
+			clearHold(spec.ID)
 			ledger[spec.ID] = gridLedgerRow{count: count, builtAt: sql.NullTime{Time: time.Now().UTC(), Valid: true}, status: "ok", updatedAt: time.Now().UTC()}
 			log.Printf("[SegmentGrid] %q delta-merged: +%d/-%d → %d members (prior %d, %+.1f%%) in %dms",
 				spec.Name, addN, remN, count, prior, finalPct, durMs())
@@ -1259,11 +1426,10 @@ func (w *SegmentGridWorker) buildSegments(ctx context.Context, need []gridSegmen
 		// --allow-empty semantics; a 0-member grid cell on an active brand
 		// is an upstream fault, not intent).
 		if newN == 0 && prior > 0 {
-			skipped++
-			consecFails = 0
-			w.ledgerUpsert(ctx, spec.ID, prior, p.source, "skipped_delta", durMs(), deltaPct,
-				fmt.Sprintf("empty result — refusing to wipe %d members", prior))
-			log.Printf("[SegmentGrid] %q SKIP(empty): %d → 0", spec.Name, prior)
+			if holdShrink(spec, p.source, prior, 0, nil, durMs, deltaPct,
+				fmt.Sprintf("empty result — refusing to wipe %d members", prior)) {
+				return true, built, skipped, failed
+			}
 			continue
 		}
 		if newN == 0 && prior == 0 {
@@ -1275,7 +1441,17 @@ func (w *SegmentGridWorker) buildSegments(ctx context.Context, need []gridSegmen
 			w.ledgerUpsert(ctx, spec.ID, 0, p.source, "skipped_delta", durMs(), 0, "empty result on empty segment")
 			continue
 		}
-		if gridDeltaGuardTrips(prior, newN, segmentGridMaxDropPct, segmentGridMaxGrowthPct, segmentGridMinGuardSize) {
+		if forced[spec.ID] {
+			log.Printf("[SegmentGrid] %q FORCE: %d → %d (%+.1f%%) — size guards skipped by operator request", spec.Name, prior, newN, deltaPct)
+		} else if gridDropTrips(prior, newN, segmentGridMaxDropPct, segmentGridMinGuardSize) {
+			// Full-path drop: MERGE the new members in (ON CONFLICT no-op for
+			// the ones already held) and keep the removes — never a swap.
+			if holdShrink(spec, p.source, prior, newN, members, durMs, deltaPct,
+				fmt.Sprintf("delta guard: %d → %d (%+.1f%%; drop limit -%.0f%%)", prior, newN, deltaPct, segmentGridMaxDropPct)) {
+				return true, built, skipped, failed
+			}
+			continue
+		} else if gridDeltaGuardTrips(prior, newN, segmentGridMaxDropPct, segmentGridMaxGrowthPct, segmentGridMinGuardSize) {
 			skipped++
 			consecFails = 0
 			w.ledgerUpsert(ctx, spec.ID, prior, p.source, "skipped_delta", durMs(), deltaPct,
@@ -1294,6 +1470,7 @@ func (w *SegmentGridWorker) buildSegments(ctx context.Context, need []gridSegmen
 		built++
 		consecFails = 0
 		w.ledgerUpsert(ctx, spec.ID, newN, p.source, "ok", durMs(), deltaPct, "")
+		clearHold(spec.ID)
 		// Stamp which snapshot this membership corresponds to (tomorrow's
 		// diff base) — or CLEAR it when the build ran without a snapshot, so
 		// a stale base can never be diffed against.
@@ -1602,6 +1779,93 @@ func (w *SegmentGridWorker) ledgerUpsert(ctx context.Context, segmentID string, 
 	}
 }
 
+// loadHoldState reads the held-shrink streaks. (nil, false) when the columns
+// are absent or the read failed — the pass then holds/applies adds as usual
+// but tracks no streak and raises no alert.
+func (w *SegmentGridWorker) loadHoldState(ctx context.Context, ids []string) (map[string]gridHoldState, bool) {
+	out := make(map[string]gridHoldState, len(ids))
+	if len(ids) == 0 {
+		return out, true
+	}
+	rows, err := w.db.QueryContext(ctx, `
+		SELECT segment_id::text, COALESCE(guard_hold_streak, 0), COALESCE(guard_hold_projected, 0)
+		FROM mailing_segment_build_ledger
+		WHERE segment_id = ANY($1::uuid[])
+	`, pq.Array(ids))
+	if err != nil {
+		log.Printf("[SegmentGrid] hold-state read failed (held-shrink streaks/alerts off this pass): %v", err)
+		return nil, false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var st gridHoldState
+		if err := rows.Scan(&id, &st.streak, &st.projected); err != nil {
+			log.Printf("[SegmentGrid] hold-state scan failed (streaks/alerts off this pass): %v", err)
+			return nil, false
+		}
+		out[id] = st
+	}
+	if err := rows.Err(); err != nil {
+		log.Printf("[SegmentGrid] hold-state read truncated (streaks/alerts off this pass): %v", err)
+		return nil, false
+	}
+	return out, true
+}
+
+// ledgerStampHold writes the streak (0 clears it). Best-effort, its own
+// statement so absent columns never break the core ledger writes.
+func (w *SegmentGridWorker) ledgerStampHold(ctx context.Context, segmentID string, streak int, projected int64) {
+	wctx, cancel := gridLedgerCtx(ctx)
+	defer cancel()
+	if _, err := w.db.ExecContext(wctx, `
+		UPDATE mailing_segment_build_ledger
+		   SET guard_hold_streak = $2, guard_hold_projected = $3
+		 WHERE segment_id = $1::uuid
+	`, segmentID, streak, projected); err != nil {
+		log.Printf("[SegmentGrid] hold-streak stamp failed for %s: %v", segmentID, err)
+	}
+}
+
+// ledgerSetHeldCount records the post-merge member count after a held pass
+// applied adds (ledgerUpsert keeps the old count on non-ok statuses, and
+// the next pass's guard must compare against what is really there).
+// last_built_at is NOT advanced: the last COMPLETE build date stays honest.
+func (w *SegmentGridWorker) ledgerSetHeldCount(ctx context.Context, segmentID string, count int64) {
+	wctx, cancel := gridLedgerCtx(ctx)
+	defer cancel()
+	if _, err := w.db.ExecContext(wctx, `
+		UPDATE mailing_segment_build_ledger SET subscriber_count = $2 WHERE segment_id = $1::uuid
+	`, segmentID, count); err != nil {
+		log.Printf("[SegmentGrid] held-count stamp failed for %s: %v", segmentID, err)
+	}
+}
+
+// alertHeldShrink raises the one operator-facing alert for a shrink the guard
+// has held for segmentGridHoldAlertStreak passes (docs/SLACK_MESSAGE_STANDARD.md:
+// headline · facts · one next action). It never changes membership — the
+// catch-up is the operator's call.
+func (w *SegmentGridWorker) alertHeldShrink(spec gridSpec, lastBuilt sql.NullTime, members, projected int64, streak int, reason string) {
+	since := "never"
+	if lastBuilt.Valid {
+		since = lastBuilt.Time.UTC().Format("2006-01-02")
+	}
+	msg := notify.Message{
+		Tier:     notify.TierAlert,
+		Scope:    notify.ScopeSegment,
+		Headline: fmt.Sprintf("refresh held · `%s` · %d members, lake says %d · %d passes", spec.Name, members, projected, streak),
+		Body: fmt.Sprintf("Guard: %s\nLast full build: %s\nNew engagers: still added each pass; removes held\nNext: check the count against Postgres engagement, then approve or refuse a one-time catch-up",
+			reason, since),
+	}
+	if w.notifier == nil {
+		log.Printf("[SegmentGrid] ALERT (no notifier): %s — %s", msg.Headline, msg.Body)
+		return
+	}
+	if err := notify.Deliver(w.notifier, msg); err != nil {
+		log.Printf("[SegmentGrid] held-shrink alert failed for %q: %v", spec.Name, err)
+	}
+}
+
 // gridLedgerCtx detaches from an already-cancelled caller context so a
 // timed-out build can still record its terminal status.
 func gridLedgerCtx(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -1641,17 +1905,17 @@ func (w *SegmentGridWorker) drainQueue(ctx context.Context) {
 			 LIMIT $1
 			 FOR UPDATE SKIP LOCKED
 		 )
-		RETURNING id::text, segment_id::text
+		RETURNING id::text, segment_id::text, COALESCE(source, '')
 	`, segmentGridClaimBatch)
 	if err != nil {
 		log.Printf("[SegmentGrid] queue claim failed: %v", err)
 		return
 	}
-	type claim struct{ id, segmentID string }
+	type claim struct{ id, segmentID, source string }
 	var claims []claim
 	for rows.Next() {
 		var c claim
-		if err := rows.Scan(&c.id, &c.segmentID); err != nil {
+		if err := rows.Scan(&c.id, &c.segmentID, &c.source); err != nil {
 			continue
 		}
 		claims = append(claims, c)
@@ -1722,7 +1986,9 @@ func (w *SegmentGridWorker) drainQueue(ctx context.Context) {
 		case !m.ok:
 			w.finishRequest(ctx, c.id, "failed", m.reason)
 		default:
-			need = append(need, m.row)
+			row := m.row
+			row.force = c.source == segmentGridForceSource
+			need = append(need, row)
 		}
 	}
 	if len(need) == 0 {
@@ -1768,7 +2034,7 @@ func (w *SegmentGridWorker) drainQueue(ctx context.Context) {
 		case ok && lr.status == "ok":
 			w.finishRequest(ctx, c.id, "done", fmt.Sprintf("rebuilt: %d members", lr.count))
 		case ok && lr.status == "skipped_delta":
-			w.finishRequest(ctx, c.id, "failed", "refused by safety guard — see the segment's build ledger (last_build_status=skipped_delta)")
+			w.finishRequest(ctx, c.id, "failed", fmt.Sprintf("shrink refused by safety guard — new engagers added, removes held (%d members); see the build ledger last_error", lr.count))
 		case ok && lr.status == "error":
 			w.finishRequest(ctx, c.id, "failed", "build failed — see the segment's build ledger last_error")
 		default:

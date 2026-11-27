@@ -237,21 +237,35 @@ func TestBuildSegments_MajorityRemovalDiffRefused(t *testing.T) {
 		}
 		return out, nil
 	}
+	// 2026-11-26: the REMOVES are refused, the ADDS still land (a refused
+	// shrink must never block growth).
+	var gotAdds []gridMember
+	var gotRemoves []string
+	merges := 0
 	w.mergeFn = func(ctx context.Context, segmentID string, adds []gridMember, removes []string) (int64, error) {
-		t.Fatal("a majority-removal diff must never merge")
-		return 0, nil
+		merges++
+		gotAdds, gotRemoves = adds, removes
+		return 1550, nil
 	}
 	w.swapFn = func(ctx context.Context, segmentID string, members []gridMember) error {
 		t.Fatal("a refused diff must not fall through to a full swap")
 		return nil
 	}
+	w.loadHoldStateFn = func(ctx context.Context, ids []string) (map[string]gridHoldState, bool) { return nil, false }
 
 	expectLedgerTriple(mock, segmentGridLedgerSourceDelta, "skipped_delta", false)
+	mock.ExpectExec(`SET subscriber_count = \$2`).WithArgs(segID, int64(1550)).WillReturnResult(sqlmock.NewResult(0, 1))
 
 	ledger := map[string]gridLedgerRow{segID: {count: 1000, builtAt: nullTimeSQL(time.Now().Add(-30 * time.Hour)), status: "ok"}}
 	trip, built, skipped, failed := w.buildSegments(context.Background(), []gridSegmentRow{seg}, ledger)
 	if trip || built != 0 || skipped != 1 || failed != 0 {
 		t.Fatalf("skipped_delta expected (built=%d skipped=%d failed=%d)", built, skipped, failed)
+	}
+	if merges != 1 || len(gotAdds) != 550 || len(gotRemoves) != 0 {
+		t.Fatalf("held diff must merge the 550 adds and 0 removes, got merges=%d adds=%d removes=%d", merges, len(gotAdds), len(gotRemoves))
+	}
+	if ledger[segID].count != 1550 {
+		t.Fatalf("in-pass ledger count must follow the merge, got %d", ledger[segID].count)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("the refusal must write its skipped_delta ledger row: %v", err)

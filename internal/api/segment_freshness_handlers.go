@@ -367,6 +367,10 @@ func contextWithTimeout(r *http.Request, d time.Duration) (context.Context, cont
 type segmentRefreshRequestBody struct {
 	SegmentIDs []string `json:"segment_ids"`
 	Family     string   `json:"family"`
+	// Force bypasses the grid worker's size guards for ONE full rebuild (the
+	// operator-approved catch-up of a segment the guard has frozen). Only
+	// honoured with explicit segment_ids — never fanned out to a family.
+	Force bool `json:"force"`
 }
 
 type segmentRefreshQueued struct {
@@ -385,6 +389,10 @@ type segmentRefreshResponse struct {
 	AlreadyPending []string                `json:"already_pending"`
 	Skipped        []segmentRefreshSkipped `json:"skipped"`
 }
+
+// SegmentRefreshForceSource marks a refresh request whose one rebuild skips
+// the grid worker's drop/growth guards (worker.segmentGridForceSource).
+const SegmentRefreshForceSource = "ui-force"
 
 // segFamilyRe validates the family code ('DB', 'BCC', …).
 var segFamilyRe = regexp.MustCompile(`^[A-Z]{2,4}$`)
@@ -431,6 +439,14 @@ func (s *SegmentFreshnessService) HandleSegmentRefreshRequest(w http.ResponseWri
 	if len(body.SegmentIDs) == 0 && strings.TrimSpace(body.Family) == "" {
 		respondError(w, http.StatusBadRequest, "segment_ids or family is required")
 		return
+	}
+	if body.Force && strings.TrimSpace(body.Family) != "" {
+		respondError(w, http.StatusBadRequest, "force requires explicit segment_ids, not a family")
+		return
+	}
+	reqSource := "ui"
+	if body.Force {
+		reqSource = SegmentRefreshForceSource
 	}
 	ctx := r.Context()
 
@@ -535,7 +551,7 @@ func (s *SegmentFreshnessService) HandleSegmentRefreshRequest(w http.ResponseWri
 			continue
 		}
 		seen[t.id] = true
-		reqID, queued, err := enqueueSegmentRefresh(ctx, s.db, t.id, orgID, "ui")
+		reqID, queued, err := enqueueSegmentRefresh(ctx, s.db, t.id, orgID, reqSource)
 		if err != nil {
 			resp.Skipped = append(resp.Skipped, segmentRefreshSkipped{SegmentID: t.id, Reason: "queue insert failed: " + err.Error()})
 			continue

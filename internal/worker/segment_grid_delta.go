@@ -109,6 +109,17 @@ const SegmentGridLedgerFullBuiltAtDDL = `ALTER TABLE mailing_segment_build_ledge
 // SegmentGridLedgerSnapshotDtDDL — see SegmentGridLedgerFullBuiltAtDDL.
 const SegmentGridLedgerSnapshotDtDDL = `ALTER TABLE mailing_segment_build_ledger ADD COLUMN IF NOT EXISTS last_snapshot_dt TEXT`
 
+// SegmentGridLedgerHoldStreakDDL / SegmentGridLedgerHoldProjectedDDL carry the
+// held-shrink streak (2026-11-26): consecutive passes the drop guard held the
+// removes, and the size that pass projected. Nullable, no default — instant
+// ADD COLUMN inside the same 2s lock_timeout bracket. Absent columns degrade
+// to "no streak tracking / no alert"; the hold-removes/apply-adds behavior
+// itself needs no schema.
+const SegmentGridLedgerHoldStreakDDL = `ALTER TABLE mailing_segment_build_ledger ADD COLUMN IF NOT EXISTS guard_hold_streak INT`
+
+// SegmentGridLedgerHoldProjectedDDL — see SegmentGridLedgerHoldStreakDDL.
+const SegmentGridLedgerHoldProjectedDDL = `ALTER TABLE mailing_segment_build_ledger ADD COLUMN IF NOT EXISTS guard_hold_projected BIGINT`
+
 // ---------------------------------------------------------------------------
 // Delta state (ledger columns + snapshot bookkeeping)
 // ---------------------------------------------------------------------------
