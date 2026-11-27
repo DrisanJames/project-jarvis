@@ -10,7 +10,11 @@ set -euo pipefail
 #                                             digest, skip build/push entirely
 #   bash deploy/deploy.sh --dry-run           print the plan + the env diff,
 #                                             register nothing, update nothing
-#   (--config-only and --dry-run compose)
+#   bash deploy/deploy.sh --register-only     build -> ECR -> register, print the
+#                                             new task-def ARN, DO NOT touch the
+#                                             service (canary via run-task)
+#   (--config-only and --dry-run compose; --register-only composes with
+#    --config-only)
 #
 # The env of the ignite-server container is rendered from deploy/env.manifest.json
 # by prepare_task_definition.py. A hand-run `aws ecs register-task-definition`
@@ -21,11 +25,13 @@ set -euo pipefail
 
 CONFIG_ONLY=0
 DRY_RUN=0
+REGISTER_ONLY=0
 for arg in "$@"; do
   case "$arg" in
-    --config-only) CONFIG_ONLY=1 ;;
-    --dry-run)     DRY_RUN=1 ;;
-    -h|--help)     sed -n '3,20p' "$0"; exit 0 ;;
+    --config-only)   CONFIG_ONLY=1 ;;
+    --dry-run)       DRY_RUN=1 ;;
+    --register-only) REGISTER_ONLY=1 ;;
+    -h|--help)     sed -n '3,24p' "$0"; exit 0 ;;
     *) echo "unknown argument: $arg" >&2; exit 1 ;;
   esac
 done
@@ -308,6 +314,16 @@ NEW_TASK_DEF_ARN="$(aws ecs register-task-definition \
   "${AWS_ARGS[@]}" \
   --query 'taskDefinition.taskDefinitionArn' \
   --output text)"
+
+if [ "$REGISTER_ONLY" = "1" ]; then
+  echo ""
+  echo "=== REGISTER ONLY ==="
+  echo "registered     : $NEW_TASK_DEF_ARN"
+  echo "git sha        : $GIT_SHA"
+  echo "service        : $ECS_SERVICE UNCHANGED (still on $CURRENT_TASK_DEF_ARN)"
+  echo "next           : run-task canary, then: aws ecs update-service --cluster $ECS_CLUSTER --service $ECS_SERVICE --task-definition $NEW_TASK_DEF_ARN"
+  exit 0
+fi
 
 echo "Updating ECS service to task definition $NEW_TASK_DEF_ARN"
 aws ecs update-service \

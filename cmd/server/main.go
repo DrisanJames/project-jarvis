@@ -4539,8 +4539,9 @@ func runStartupMigrations(db *sql.DB) {
 		{"aug21_seg_grid_ledger_full_built_at", worker.SegmentGridLedgerFullBuiltAtDDL},
 		{"aug21_seg_grid_ledger_snapshot_dt", worker.SegmentGridLedgerSnapshotDtDDL},
 		// Held-shrink streak (2026-11-26): nullable, no default = instant.
-		// Absent → the grid still applies adds on a held drop; only the
-		// streak/alert is off.
+		// Absent → a held drop is still held (and its adds merged only when
+		// lane segment_grid_hold_apply_adds is live); only the streak/alert
+		// is off.
 		{"nov26_seg_grid_ledger_hold_streak", worker.SegmentGridLedgerHoldStreakDDL},
 		{"nov26_seg_grid_ledger_hold_projected", worker.SegmentGridLedgerHoldProjectedDDL},
 		{"aug21_seg_grid_delta_lock_timeout_reset", worker.SegmentGridLockTimeoutResetDDL},
@@ -13151,9 +13152,9 @@ END $$`},
 	// table + an idempotent seed — O(1), fits the 5s slice (agent_mode_migrations.go).
 	migrations = append(migrations, agentModeMigrations...)
 
-	// Advertiser suppression (2026-11-26): domain list + match checkpoint tables
-	// and the offer_suppression_gate mode row. Tiny, O(1), after the lane-mode
-	// table the seed needs (offer_suppression_migrations.go).
+	// Advertiser suppression (2026-11-26): the offer_suppression_gate mode row,
+	// after the lane-mode table it needs. Its three tables are in
+	// criticalSendPathDDL since 2026-11-27 (offer_suppression_migrations.go).
 	migrations = append(migrations, offerSuppressionMigrations...)
 
 	// REQ-118 Drip Supply Chain schema (§1). Appended rather than inlined so
