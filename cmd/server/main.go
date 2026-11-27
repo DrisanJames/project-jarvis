@@ -13171,6 +13171,10 @@ END $$`},
 	// tables only, nothing on the send path (content_desk_migrations.go).
 	migrations = append(migrations, contentDeskMigrations...)
 
+	// Agent policy revisions + decision record (2026-11-27, review D5/D6): new agent_policy_* / agent_decision* tables,
+	// the plpgsql guard, the key registry seeded from api.AgentPolicyRegistry() — all O(1) (agent_policy_migrations.go).
+	migrations = append(migrations, agentPolicyMigrations...)
+
 	// ── Data Ingest dashboard (REQ 2026-09-20, U1) ──────────────────────────
 	// Three ADD COLUMN IF NOT EXISTS on a SMALL table (partner_inbound_batches,
 	// not partitioned, thousands of rows) + two brand-new empty tables. Every

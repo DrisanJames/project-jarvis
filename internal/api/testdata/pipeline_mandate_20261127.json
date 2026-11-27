@@ -1,0 +1,69 @@
+{
+  "_doc": "The CONFINEMENTS of the SES New Data Pipeline oversight agent (agents/pipeline/agent.py). Operator 2026-11-10: 'The agent should work within the confinements in which we are setting right now, unless explicitly changed by me, the operator.' EDITABLE ONLY BY THE OPERATOR. Read on every run; the S3 state copy agents/jobs/state/pipeline_agent/pipeline_mandate.json (synced by deploy/agents/entrypoint.sh, S3 wins over the image) takes precedence over this repo file. The agent never writes either file and never lets a learned value change anything here (learning tunes its FORECASTS only). Authority: brain #28307 #28317 #28332 #28374 (operator policy, candidate until the operator activates).",
+  "version": 1,
+  "effective": "2026-11-10",
+  "authority": ["28307", "28317", "28332", "28374"],
+  "lane": "ses",
+  "gmail": "out",
+  "new_data": "never_mailed_only",
+  "never_draw": ["loan_depot", "internal_auto"],
+  "one_send_per_person_per_day": true,
+  "never_cut": true,
+  "steps_from": "operator",
+  "max_touch": 5,
+  "microsoft": {
+    "share_of_unique_mailed": 0.20,
+    "posture": "hold",
+    "_doc": "new data = 20% of unique people mailed on SES; held at the level in force (agents/jobs/state/pipeline_contracts.json) until the operator steps it"
+  },
+  "ladder": {
+    "_doc": "non-Microsoft ISPs: +20% of the 11-09 SES baseline per day for 5 days to x2, capped at the SES caps; after day 5 HOLD (steps only from the operator, never a cut). Pipeline D1 = 11-10 (same-day second cohort), family D1 = 11-11 (cli.py x2 ladder ruling 13:25 MT).",
+    "baseline_day": "2026-11-09",
+    "baselines": {"apple": 185096, "yahoo": 267366, "comcast": 181167, "other": 41373, "aol": 36831, "att": 21765, "sbcglobal": 17535},
+    "start": {"apple": "2026-11-10", "other": "2026-11-10", "yahoo": "2026-11-11", "comcast": "2026-11-11", "aol": "2026-11-11", "att": "2026-11-11", "sbcglobal": "2026-11-11"},
+    "step_of_baseline": 0.20,
+    "days": 5,
+    "to_multiple": 2,
+    "after": "hold"
+  },
+  "ses_caps": {
+    "_doc": "per-day SES caps the ladder may never exceed (brain #22758). Whether comcast sits inside the 1M yahoo-family cap is UNVERIFIED (cli.py) — it is left out of the group here.",
+    "apple": {"isps": ["apple"], "cap": 500000},
+    "yahoo_family": {"isps": ["yahoo", "aol", "att", "sbcglobal"], "cap": 1000000}
+  },
+  "comcast": {"never_stop": true, "never_cut": true},
+  "content": {
+    "_doc": "content by ISP x touch (requirements 'Rulings that bind'). The agent compares agents/pipeline/data/pipeline_content.json to this plan and asks the operator on a mismatch; it never edits content.",
+    "_doc_2026_11_23": "operator 2026-11-23: 'Everywhere you see liberty should become farmers' + 'Remove AARP swap with ehealth or Farmers' - emails 2-5 alternate Farmers Consumer Direct CPM and eHealth; no CPM pool.",
+    "microsoft": {"1": ["newsletter"], "2": ["eH-Sav", "eH-Sw"], "3": ["FarmersCD"], "4": ["eH-Sav", "eH-Sw"], "5": ["FarmersCD"]},
+    "apple": {"1": ["eH-Sav", "eH-Sw"], "2": ["FarmersCD"], "3": ["eH-Sav", "eH-Sw"], "4": ["FarmersCD"], "5": ["eH-Sav", "eH-Sw"]},
+    "longtail": {"1": ["eH-Sav", "eH-Sw"], "2": ["eH-Sav", "eH-Sw"], "3": ["eH-Sav", "eH-Sw"], "4": ["eH-Sav", "eH-Sw"], "5": ["eH-Sav", "eH-Sw"]},
+    "yahoo_family": "newsletters_only",
+    "comcast": "newsletters_only"
+  },
+  "cleaning": {"order": "system_sized", "cover_days": 3, "ceiling": null, "operator_stop_at": null, "order_by": "23:00"},
+  "low_supply_days": 3,
+  "agent": {
+    "cadence_minutes": 30,
+    "report_hour_mt": 7,
+    "max_repairs_per_step_per_day": 1,
+    "contracts_by": "23:40",
+    "produce_by": "00:30",
+    "anchor": "02:01",
+    "build_lead_minutes": 20,
+    "rollup_by": "08:00",
+    "cache_minutes": {"supply": 1440, "touch": 1440, "activation": 1440, "delivery": 120, "contracts": 120},
+    "activation_soft_pct": 70,
+    "_report_only": "delivery thresholds colour the journal only; nothing here ever changes volume",
+    "deferred_warn_pct": 10,
+    "complaint_warn_pct": 0.05,
+    "block57_warn_pct": 1
+  },
+  "repairs": {
+    "_doc": "the ONLY steps the agent may re-run, each as its OWN ECS task (never in-process — brain #18862), byte-identical to its deploy_agents.py schedule; {D} = the date checked, {Y} = the day before. Contract filing and the producer only for today / tomorrow and only when the levels are inside this mandate.",
+    "rollup": {"module": "agents.pipeline.rollup", "args": ["--date", "{Y}", "--dry"], "max_s": 7200},
+    "contracts": {"module": "agents.pipeline.cli", "args": ["file", "--date", "{D}", "--confirm-live"], "max_s": 7200},
+    "produce": {"module": "agents.pipeline.cli", "args": ["produce", "--date", "{D}", "--confirm-live"], "max_s": 14400}
+  },
+  "report": {"channel": "send-ops", "needs_you_channel": "approvals", "alerts_channel": "jarvis-data", "scope": "Ingest"}
+}

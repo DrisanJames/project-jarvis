@@ -1291,6 +1291,10 @@ func (s *Server) SetMailingDB(db *sql.DB) {
 			// + the lane agent mode flag (operator 2026-11-25), GET/PUT
 			// /api/mailing/agents/modes[/{lane}] (internal/api/agent_modes.go).
 			NewWarmupAgentService().WithModes(NewAgentModeService(db)).RegisterRoutes(r)
+			// Agent policy revisions + decision record (review D5/D6, 2026-11-27): /api/mailing/agent-policy/*
+			// (agent_policy.go) and /api/mailing/agent-decisions/* (agent_decisions.go).
+			NewAgentPolicyService(db).RegisterRoutes(r)
+			NewAgentDecisionService(db).RegisterRoutes(r)
 
 			// === SEND-DAY AUDIENCE EXPORT + SUPPRESSION SCRUB (operator 2026-07-27) ===
 			// The Optizmo compliance loop as software: GET
