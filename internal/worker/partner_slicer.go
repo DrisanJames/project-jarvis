@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/lib/pq"
 	"io"
 	"log"
 	"strings"
@@ -594,19 +595,102 @@ func (ps *PartnerSlicer) bulkInsertSurvivors(ctx context.Context, b *partnerBatc
 		}
 	}
 
-	upsert := pcqRepushUpsertClause
-	if landing == "pending_eo" && LaneModeLive(ctx, ps.db, "", RepushUnparkLane) {
-		upsert = pcqRepushUpsertClausePendingEO
-	}
 	q := fmt.Sprintf(`
 		INSERT INTO partner_clean_queue
 		    %s
-		VALUES %s`+upsert, colList, strings.Join(placeholders, ","))
+		VALUES %s`+pcqRepushUpsertClause, colList, strings.Join(placeholders, ","))
 	if _, err := ps.db.ExecContext(ctx, q, args...); err != nil {
 		return nil, err
 	}
+	if landing == "pending_eo" && LaneModeLive(ctx, ps.db, "", RepushUnparkLane) {
+		md5s := make([]string, len(recs))
+		for i, rec := range recs {
+			md5s[i] = rec.MD5
+		}
+		// Best effort AFTER the insert: a failure leaves the held rows held
+		// (their state before this batch) and the next re-push retries.
+		if n, err := ps.releaseHeldRepushes(ctx, b.vertical, md5s); err != nil {
+			log.Printf("[PartnerSlicer] batch %s: re-push un-park skipped: %v", b.id, err)
+		} else if n > 0 {
+			log.Printf("[PartnerSlicer] batch %s: re-push un-park released %d held rows to pending_eo", b.id, n)
+		}
+	}
 	return recs, nil
 }
+
+// releaseHeldRepushes moves re-pushed HELD rows of a pending_eo-declared batch
+// to pending_eo, BOUNDED per Denver day (review 2026-11-27 item 3). One
+// transaction: lock today's counter row, read the operator's daily_max
+// (partner_repush_unpark_policy — no row or unreadable = release nothing),
+// release at most daily_max - released rows (oldest id first, SKIP LOCKED),
+// add what moved to the counter, commit. Re-running the same file releases
+// nothing twice: a released row is pending_eo, no longer held.
+func (ps *PartnerSlicer) releaseHeldRepushes(ctx context.Context, vertical string, md5s []string) (int, error) {
+	if len(md5s) == 0 {
+		return 0, nil
+	}
+	tx, err := ps.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback() //nolint:errcheck // committed below
+	if _, err := tx.ExecContext(ctx, pcqUnparkDayUpsert); err != nil {
+		return 0, fmt.Errorf("day counter: %w", err)
+	}
+	var released, dailyMax int
+	if err := tx.QueryRowContext(ctx, pcqUnparkBudgetSQL).Scan(&released, &dailyMax); err != nil {
+		return 0, fmt.Errorf("budget read (nothing released): %w", err)
+	}
+	room := dailyMax - released
+	if room <= 0 {
+		return 0, tx.Commit()
+	}
+	res, err := tx.ExecContext(ctx, pcqUnparkReleaseSQL, vertical, pq.Array(md5s), room)
+	if err != nil {
+		return 0, fmt.Errorf("release: %w", err)
+	}
+	n64, _ := res.RowsAffected()
+	n := int(n64)
+	if n > 0 {
+		if _, err := tx.ExecContext(ctx, pcqUnparkCountSQL, n); err != nil {
+			return 0, fmt.Errorf("count: %w", err)
+		}
+	}
+	return n, tx.Commit()
+}
+
+const pcqUnparkDayUpsert = `
+	INSERT INTO partner_repush_unpark_daily (day, released) VALUES ((now() AT TIME ZONE 'America/Denver')::date, 0)
+	ON CONFLICT (day) DO NOTHING`
+
+const pcqUnparkBudgetSQL = `
+	SELECT d.released, p.daily_max
+	  FROM partner_repush_unpark_daily d
+	  JOIN partner_repush_unpark_policy p ON p.org_id = '00000000-0000-0000-0000-000000000001'::uuid
+	 WHERE d.day = (now() AT TIME ZONE 'America/Denver')::date
+	   FOR UPDATE OF d`
+
+// pcqUnparkReleaseSQL is the pending_eo un-park leg (formerly a CASE leg of the
+// upsert, unbounded): held + no EO result, never a Gmail address (stored family
+// and address domain), only rows of THIS batch, at most $3. MATERIALIZED CTE,
+// not "id IN (SELECT … LIMIT n)": the planner may rescan an IN-subquery and
+// update more than n rows (measured on local PG 2026-11-27: limit 4 moved 6).
+const pcqUnparkReleaseSQL = `
+	WITH pick AS MATERIALIZED (
+	        SELECT c.id FROM partner_clean_queue c
+	         WHERE c.vertical = $1 AND c.email_md5 = ANY($2)
+	           AND c.status = 'held' AND c.eo_result IS NULL
+	           AND COALESCE(c.isp_family, '') <> 'gmail'
+	           AND lower(split_part(c.email, '@', 2)) NOT IN ('gmail.com','googlemail.com')
+	         ORDER BY c.id
+	         LIMIT $3
+	           FOR UPDATE SKIP LOCKED)
+	UPDATE partner_clean_queue q SET status = 'pending_eo'
+	  FROM pick WHERE q.id = pick.id AND q.status = 'held'`
+
+const pcqUnparkCountSQL = `
+	UPDATE partner_repush_unpark_daily SET released = released + $1, updated_at = now()
+	 WHERE day = (now() AT TIME ZONE 'America/Denver')::date`
 
 // pcqRepushUpsertClause is the re-push signal capture (operator 2026-07-26):
 // a repeat push stamps last_pushed_at/push_count on the existing row, and
@@ -631,39 +715,19 @@ const pcqRepushUpsertClause = `
 // re-push un-park on (live) or leaves it off (shadow / missing row).
 const RepushUnparkLane = "repush_unpark"
 
-// pcqRepushUpsertClausePendingEO is the re-push clause for a batch whose door
-// DECLARED landing_status=pending_eo (the SFTP Plus puller's __eo half: every
-// non-parked provider, on arrival). Identical to pcqRepushUpsertClause plus ONE
-// leg: a row still 'held' with no EO result goes to 'pending_eo', so the new
-// declaration governs a re-pushed address instead of an old hold (operator
-// 2026-11-17 "SFTP Plus mails on arrival, only Gmail parked"; brain #39343:
-// 4,714 non-Gmail rows held under the superseded 10-29 quota rule stayed held
-// through every re-push). Gmail never leaves 'held' here — parking is declared
-// by the puller per row (attribits_sftp_pull.py PARK_DEFAULT = {gmail}, the
-// __held half), and this guard keeps a Gmail address parked even if it ever
-// arrives in a pending_eo batch. Undeclared batches (partner API door) keep the
-// original clause byte for byte.
+// The pending_eo UN-PARK (operator 2026-11-17 "SFTP Plus mails on arrival,
+// only Gmail parked"; brain #39343: 4,714 non-Gmail rows held under the
+// superseded 10-29 quota rule stayed held through every re-push): a re-pushed
+// address in a batch whose door DECLARED landing_status=pending_eo, still
+// 'held' with no EO result, moves to 'pending_eo' — never a Gmail address.
+// Since review 2026-11-27 it is a separate bounded step (releaseHeldRepushes),
+// not a CASE leg of the upsert: the upsert is pcqRepushUpsertClause for every
+// batch, byte for byte.
 //
 // SWITCH: agent_lane_modes lane RepushUnparkLane ('repush_unpark'), seeded
-// shadow (cmd/server/agent_mode_migrations.go). Shadow = the original clause,
-// nothing moves; live = this clause for pending_eo-declared batches. Flip with
-// PUT /api/mailing/agents/modes/repush_unpark (X-Admin-Key) — no deploy.
-const pcqRepushUpsertClausePendingEO = `
-		ON CONFLICT (vertical, email_md5) DO UPDATE
-		SET last_pushed_at = now(),
-		    push_count     = partner_clean_queue.push_count + 1,
-		    status         = CASE
-		        WHEN partner_clean_queue.status = 'mailed'
-		         AND partner_clean_queue.eo_result IN ('Verified','Complainer')
-		        THEN 'ready'
-		        WHEN partner_clean_queue.status = 'held'
-		         AND partner_clean_queue.eo_result IS NULL
-		         AND COALESCE(partner_clean_queue.isp_family, '') <> 'gmail'
-		         AND lower(split_part(partner_clean_queue.email, '@', 2)) NOT IN ('gmail.com','googlemail.com')
-		        THEN 'pending_eo'
-		        ELSE partner_clean_queue.status
-		    END
-	`
+// shadow. Shadow (or no row) = no release query at all. Live = release up to
+// partner_repush_unpark_policy.daily_max per Denver day (seeded 1000; PUT
+// /api/mailing/agents/repush-unpark/policy, X-Admin-Key, audited).
 
 // dedupeByMD5 collapses repeat emails inside a single slice, keeping the first
 // occurrence. Required by the ON CONFLICT DO UPDATE in bulkInsertSurvivors:

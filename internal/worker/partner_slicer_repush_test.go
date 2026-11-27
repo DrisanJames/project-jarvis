@@ -322,60 +322,46 @@ func TestPartnerBatch_IngestSupplyClass(t *testing.T) {
 // operator 2026-11-17 "SFTP Plus mails on arrival, only Gmail parked")
 // -----------------------------------------------------------------------------
 
-// The pending_eo clause is the original clause plus exactly one leg:
-// held + no EO result -> pending_eo, never for a Gmail address.
-func TestPcqRepushUpsertClausePendingEO_Semantics(t *testing.T) {
-	c := pcqRepushUpsertClausePendingEO
+// The bounded un-park statement: held + no EO result, this batch only, never
+// Gmail, LIMIT = the day's remaining budget, SKIP LOCKED.
+func TestPcqUnparkReleaseSQL_Semantics(t *testing.T) {
+	c := pcqUnparkReleaseSQL
 	for _, want := range []string{
-		"ON CONFLICT (vertical, email_md5) DO UPDATE",
-		"last_pushed_at = now()",
-		"push_count     = partner_clean_queue.push_count + 1",
-		"WHEN partner_clean_queue.status = 'mailed'",
-		"eo_result IN ('Verified','Complainer')",
-		"WHEN partner_clean_queue.status = 'held'",
-		"AND partner_clean_queue.eo_result IS NULL",
-		"THEN 'pending_eo'",
-		"ELSE partner_clean_queue.status",
-	} {
-		if !strings.Contains(c, want) {
-			t.Fatalf("pending_eo clause missing %q", want)
-		}
-	}
-	// Gmail stays parked: both the stored family and the address domain guard.
-	for _, want := range []string{
-		"COALESCE(partner_clean_queue.isp_family, '') <> 'gmail'",
+		"SET status = 'pending_eo'",
+		"c.vertical = $1 AND c.email_md5 = ANY($2)",
+		"c.status = 'held' AND c.eo_result IS NULL",
+		"COALESCE(c.isp_family, '') <> 'gmail'",
 		"NOT IN ('gmail.com','googlemail.com')",
+		"LIMIT $3",
+		"FOR UPDATE SKIP LOCKED",
+		"AND q.status = 'held'",
 	} {
 		if !strings.Contains(c, want) {
-			t.Fatalf("Gmail parking guard missing %q", want)
+			t.Fatalf("un-park release missing %q", want)
 		}
 	}
-	// The un-park leg is the ONLY new leg: no other status may be moved.
-	caseBody := c[strings.Index(c, "CASE"):]
-	legs := caseBody[:strings.Index(caseBody, "ELSE")]
-	for _, banned := range []string{"dead_letter", "suppressed", "eo_in_flight", "claimed"} {
-		if strings.Contains(legs, banned) {
-			t.Fatalf("pending_eo clause must never mention %q", banned)
+	for _, banned := range []string{"dead_letter", "suppressed", "eo_in_flight", "claimed", "mailed"} {
+		if strings.Contains(c, banned) {
+			t.Fatalf("un-park release must never touch %q", banned)
 		}
 	}
-	if strings.Count(legs, "WHEN ") != 2 {
-		t.Fatalf("want exactly 2 WHEN legs (revive mailed, un-park held), got:\n%s", legs)
+	if !strings.Contains(pcqUnparkBudgetSQL, "FOR UPDATE OF d") || !strings.Contains(pcqUnparkBudgetSQL, "JOIN partner_repush_unpark_policy") {
+		t.Fatal("budget must lock the day row and require the policy row (no row = nothing released)")
 	}
 }
 
-// Clause selection: ONLY a batch declared pending_eo gets the un-park leg.
-// Negative controls: a declared `held` batch (the puller's Gmail half) and an
-// undeclared batch (partner API door) keep the original clause byte for byte,
-// so a re-push there can never move a held row.
-func TestBulkInsertSurvivors_RepushClauseByDeclaration(t *testing.T) {
+// Every batch carries the ORIGINAL upsert clause byte for byte; only a
+// pending_eo batch with the lane live runs the bounded release transaction.
+// Negative controls: shadow / no row / held / ready / undeclared run nothing.
+func TestBulkInsertSurvivors_UnparkOnlyLivePendingEO(t *testing.T) {
 	cases := []struct {
-		declared   string
-		lane       string // agent_lane_modes repush_unpark ("" = no row)
-		wantUnpark bool
+		declared    string
+		lane        string // agent_lane_modes repush_unpark ("" = no row)
+		wantRelease bool
 	}{
 		{"pending_eo", "live", true},
-		{"pending_eo", "shadow", false}, // the DB switch is off -> nothing moves
-		{"pending_eo", "", false},       // no row -> off
+		{"pending_eo", "shadow", false},
+		{"pending_eo", "", false},
 		{"held", "live", false},
 		{"ready", "live", false},
 		{"", "live", false},
@@ -384,18 +370,13 @@ func TestBulkInsertSurvivors_RepushClauseByDeclaration(t *testing.T) {
 		t.Run("declared="+tc.declared+"/lane="+tc.lane, func(t *testing.T) {
 			ResetLaneModeCache()
 			t.Cleanup(ResetLaneModeCache)
-			var got string
-			capture := sqlmock.QueryMatcherFunc(func(_, actual string) error {
-				got = actual
-				return nil
-			})
-			db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(capture))
+			db, mock, err := sqlmock.New()
 			if err != nil {
 				t.Fatalf("sqlmock: %v", err)
 			}
 			defer db.Close()
 			ps := NewPartnerSlicer(db, nil, "test-bucket", nil, PartnerSlicerConfig{})
-			b := slicerTestBatch(tc.declared)
+			mock.ExpectExec(`INSERT INTO partner_clean_queue`).WillReturnResult(sqlmock.NewResult(0, 1))
 			if tc.declared == "pending_eo" {
 				lq := mock.ExpectQuery(`SELECT mode FROM agent_lane_modes`)
 				if tc.lane == "" {
@@ -404,21 +385,47 @@ func TestBulkInsertSurvivors_RepushClauseByDeclaration(t *testing.T) {
 					lq.WillReturnRows(sqlmock.NewRows([]string{"mode"}).AddRow(tc.lane))
 				}
 			}
-			mock.ExpectExec(`INSERT INTO partner_clean_queue`).WillReturnResult(sqlmock.NewResult(0, 1))
-			if _, err := ps.bulkInsertSurvivors(context.Background(), b,
+			if tc.wantRelease {
+				mock.ExpectBegin()
+				mock.ExpectExec(`INSERT INTO partner_repush_unpark_daily`).WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectQuery(`FOR UPDATE OF d`).WillReturnRows(sqlmock.NewRows([]string{"released", "max"}).AddRow(998, 1000))
+				mock.ExpectExec(`WITH pick AS MATERIALIZED`).
+					WithArgs("lane_a", sqlmock.AnyArg(), 2).WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectExec(`UPDATE partner_repush_unpark_daily SET released = released \+ \$1`).WithArgs(1).
+					WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectCommit()
+			}
+			if _, err := ps.bulkInsertSurvivors(context.Background(), slicerTestBatch(tc.declared),
 				[]partnerRawRecord{{Email: "a@example.com", MD5: "md5a", ISPFamily: "other"}}); err != nil {
 				t.Fatalf("bulkInsertSurvivors: %v", err)
-			}
-			hasUnpark := strings.Contains(got, "THEN 'pending_eo'")
-			if hasUnpark != tc.wantUnpark {
-				t.Fatalf("declared=%q: un-park leg present=%v, want %v\n%s", tc.declared, hasUnpark, tc.wantUnpark, got)
-			}
-			if !tc.wantUnpark && !strings.HasSuffix(got, pcqRepushUpsertClause) {
-				t.Fatalf("declared=%q must carry the original clause byte for byte", tc.declared)
 			}
 			if err := mock.ExpectationsWereMet(); err != nil {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+// Budget exhausted for the day, or no policy row: nothing is released.
+func TestReleaseHeldRepushes_BudgetExhaustedOrNoPolicy(t *testing.T) {
+	db, mock, _ := sqlmock.New()
+	defer db.Close()
+	ps := NewPartnerSlicer(db, nil, "test-bucket", nil, PartnerSlicerConfig{})
+	mock.ExpectBegin()
+	mock.ExpectExec(`INSERT INTO partner_repush_unpark_daily`).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(`FOR UPDATE OF d`).WillReturnRows(sqlmock.NewRows([]string{"released", "max"}).AddRow(1000, 1000))
+	mock.ExpectCommit()
+	if n, err := ps.releaseHeldRepushes(context.Background(), "lane_a", []string{"m1"}); n != 0 || err != nil {
+		t.Fatalf("exhausted: n=%d err=%v", n, err)
+	}
+	mock.ExpectBegin()
+	mock.ExpectExec(`INSERT INTO partner_repush_unpark_daily`).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(`FOR UPDATE OF d`).WillReturnError(sql.ErrNoRows) // no policy row
+	mock.ExpectRollback()
+	if n, err := ps.releaseHeldRepushes(context.Background(), "lane_a", []string{"m1"}); n != 0 || err == nil {
+		t.Fatalf("no policy row must release nothing and say so: n=%d err=%v", n, err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
 	}
 }

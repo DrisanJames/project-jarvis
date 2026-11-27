@@ -60,11 +60,31 @@ var agentModeMigrations = []struct {
 		        'seed', 'seeded 2026-11-27, shadow by default')
 		ON CONFLICT (org_id, lane) DO NOTHING`},
 	// Partner re-push un-park (brain #39343): live = a re-push in a batch declared pending_eo moves a still-held,
-	// never-EO'd, non-Gmail address to pending_eo (internal/worker/partner_slicer.go pcqRepushUpsertClausePendingEO).
+	// never-EO'd, non-Gmail address to pending_eo (internal/worker/partner_slicer.go releaseHeldRepushes), at most
+	// partner_repush_unpark_policy.daily_max per Denver day.
 	// Seeded shadow: the held backlog is released only when the operator flips it.
 	{"agent_lane_modes_seed_repush_unpark_20261127", `INSERT INTO agent_lane_modes (org_id, lane, mode, description, updated_by, reason)
 		VALUES ('00000000-0000-0000-0000-000000000001'::uuid, 'repush_unpark', 'shadow',
 		        'partner re-push un-park: held + no EO result + not Gmail -> pending_eo when re-pushed in a pending_eo batch (internal/worker/partner_slicer.go) — READ by code',
 		        'seed', 'seeded 2026-11-27, shadow by default')
 		ON CONFLICT (org_id, lane) DO NOTHING`},
+	// Un-park BOUND (review 2026-11-27 item 3): the operator's per-Denver-day maximum of rows the un-park may release
+	// (no row = release nothing), and the day counter it is charged against in the same transaction. New tiny tables;
+	// the seed is 1000/day and never overwrites an operator's value. Set with PUT
+	// /api/mailing/agents/repush-unpark/policy (X-Admin-Key, audited).
+	{"partner_repush_unpark_policy_create_20261127", `CREATE TABLE IF NOT EXISTS partner_repush_unpark_policy (
+		org_id     UUID PRIMARY KEY,
+		daily_max  INT NOT NULL CHECK (daily_max >= 0 AND daily_max <= 1000000),
+		updated_by TEXT NOT NULL DEFAULT 'seed',
+		reason     TEXT NOT NULL DEFAULT '',
+		updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	)`},
+	{"partner_repush_unpark_policy_seed_20261127", `INSERT INTO partner_repush_unpark_policy (org_id, daily_max, updated_by, reason)
+		VALUES ('00000000-0000-0000-0000-000000000001'::uuid, 1000, 'seed', 'seeded 2026-11-27: 1000 released rows per Denver day')
+		ON CONFLICT (org_id) DO NOTHING`},
+	{"partner_repush_unpark_daily_create_20261127", `CREATE TABLE IF NOT EXISTS partner_repush_unpark_daily (
+		day        DATE PRIMARY KEY,
+		released   INT NOT NULL DEFAULT 0 CHECK (released >= 0),
+		updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	)`},
 }
