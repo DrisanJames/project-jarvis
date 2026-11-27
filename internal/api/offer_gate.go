@@ -32,16 +32,21 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
 	"github.com/ignite/sparkpost-monitor/internal/engine"
+	"github.com/ignite/sparkpost-monitor/internal/worker"
 )
 
 // offerGateKillSwitch fails the deploy gate OPEN when set to "1". Every
@@ -315,4 +320,264 @@ func (s *PMTACampaignService) HandleAttachOffer(w http.ResponseWriter, r *http.R
 		"offer_name":         offerName,
 		"suppression_caveat": attachOfferSuppressionCaveat,
 	})
+}
+
+// ---------------------------------------------------------------------------
+// Advertiser suppression COVERAGE gate (2026-11-26, brain #39180).
+//
+// The deploy gate above makes sure a campaign HAS an offer; this one asks
+// whether that offer HAS advertiser suppression data, at plan time, for every
+// campaign planPMTAAudience plans. Mode comes from ONE predicate shared with
+// the send worker: worker.CurrentOfferSuppressionGateMode (off | report |
+// block; default report = log + counter + plan warning, mails as before).
+//
+// Verdicts:
+//   - no_data: 0 advertiser rows in mailing_offer_suppressions (our own
+//     reason='converted' ledger does not count — it is not the advertiser's
+//     file) and no Bloom loaded for the offer.
+//   - stale:   OFFER_SUPPRESSION_MAX_AGE_HOURS > 0 and the last refresh
+//     (nightly sync / scrub / cleanse import, whichever is newest) is older or
+//     unknown. Unset/0 = age is reported, never judged: there is no fitted
+//     model for this threshold — it is an advertiser-contract number the
+//     operator sets.
+//   - ok
+//
+// block refuses the plan for no_data/stale (the finalizer marks the campaign
+// failed with the reason). Status for /health.offer_suppression is in memory
+// per task (both ECS tasks keep their own).
+// ---------------------------------------------------------------------------
+
+const (
+	offerCoverageOK      = "ok"
+	offerCoverageNoData  = "no_data"
+	offerCoverageStale   = "stale"
+	offerCoverageMaxAgeE = "OFFER_SUPPRESSION_MAX_AGE_HOURS"
+
+	planWarnOfferSuppressionCoverage = "offer_suppression_coverage"
+)
+
+type offerSuppressionCoverage struct {
+	CampaignID      string                          `json:"campaign_id,omitempty"`
+	OfferID         string                          `json:"offer_id"`
+	OfferName       string                          `json:"offer_name"`
+	Mode            worker.OfferSuppressionGateMode `json:"mode"`
+	Verdict         string                          `json:"verdict"`
+	Reason          string                          `json:"reason"`
+	Action          string                          `json:"action"`
+	Source          string                          `json:"source"` // optizmo_link | rows_only | none
+	SyncEnabled     bool                            `json:"sync_enabled"`
+	AdvertiserRows  int                             `json:"advertiser_rows"`
+	TotalRows       int                             `json:"total_rows"`
+	Bloom           bool                            `json:"bloom"`
+	BloomElements   uint64                          `json:"bloom_elements"`
+	Domains         int                             `json:"domains"`
+	LastRefreshedAt *time.Time                      `json:"last_refreshed_at"`
+	AgeHours        float64                         `json:"age_hours"` // -1 = never refreshed / unknown
+	MaxAgeHours     float64                         `json:"max_age_hours"`
+	LastSyncError   string                          `json:"last_sync_error,omitempty"`
+	CheckedAt       time.Time                       `json:"checked_at"`
+}
+
+func (c offerSuppressionCoverage) refuses() bool {
+	return c.Mode == worker.OfferGateBlock && (c.Verdict == offerCoverageNoData || c.Verdict == offerCoverageStale)
+}
+
+func offerSuppressionMaxAgeHours() float64 {
+	v, err := strconv.ParseFloat(strings.TrimSpace(os.Getenv(offerCoverageMaxAgeE)), 64)
+	if err != nil || v < 0 {
+		return 0
+	}
+	return v
+}
+
+// evaluateOfferSuppressionCoverage is the pure verdict (unit-tested).
+func evaluateOfferSuppressionCoverage(c offerSuppressionCoverage, now time.Time) offerSuppressionCoverage {
+	c.CheckedAt = now
+	c.AgeHours = -1
+	if c.LastRefreshedAt != nil {
+		c.AgeHours = now.Sub(*c.LastRefreshedAt).Hours()
+	}
+	switch {
+	case c.AdvertiserRows == 0 && !c.Bloom:
+		c.Verdict = offerCoverageNoData
+		c.Reason = fmt.Sprintf("has NO advertiser suppression data (0 advertiser rows, no Bloom; %d own-conversion rows; source=%s)", c.TotalRows-c.AdvertiserRows, c.Source)
+	case c.MaxAgeHours > 0 && (c.AgeHours < 0 || c.AgeHours > c.MaxAgeHours):
+		c.Verdict = offerCoverageStale
+		if c.AgeHours < 0 {
+			c.Reason = fmt.Sprintf("advertiser suppression was never refreshed (limit %.0f h)", c.MaxAgeHours)
+		} else {
+			c.Reason = fmt.Sprintf("advertiser suppression is %.1f h old (limit %.0f h)", c.AgeHours, c.MaxAgeHours)
+		}
+	default:
+		c.Verdict = offerCoverageOK
+		c.Reason = fmt.Sprintf("%d advertiser rows, bloom=%t, age %.1f h", c.AdvertiserRows, c.Bloom, c.AgeHours)
+	}
+	return c
+}
+
+// loadOfferSuppressionCoverage reads the offer's refresh facts (one indexed
+// row read + one indexed MAX over mailing_optizmo_scrub_jobs, 0.24 ms measured
+// in prod 2026-11-26) and evaluates the verdict. Row counts come from the
+// planner's own DB-set load (no second scan).
+func loadOfferSuppressionCoverage(ctx context.Context, db dbQuerier, offerID string, advertiserRows, totalRows int,
+	bloom bool, bloomElems uint64, mode worker.OfferSuppressionGateMode, now time.Time) (offerSuppressionCoverage, error) {
+	c := offerSuppressionCoverage{
+		OfferID: offerID, Mode: mode, AdvertiserRows: advertiserRows, TotalRows: totalRows,
+		Bloom: bloom, BloomElements: bloomElems, MaxAgeHours: offerSuppressionMaxAgeHours(),
+	}
+	var link, syncErr string
+	var last sql.NullTime
+	err := db.QueryRowContext(ctx, `
+		SELECT COALESCE(o.name, ''), COALESCE(o.optizmo_link, ''), COALESCE(o.suppression_sync_enabled, FALSE),
+		       COALESCE(o.last_suppression_sync_error, ''),
+		       GREATEST(o.last_suppression_sync_at, o.optizmo_last_scrubbed_at,
+		                (SELECT MAX(j.completed_at) FROM mailing_optizmo_scrub_jobs j
+		                  WHERE j.offer_id = o.id AND j.status = 'completed'))
+		  FROM mailing_offers o WHERE o.id = $1`, offerID).Scan(&c.OfferName, &link, &c.SyncEnabled, &syncErr, &last)
+	if err != nil && err != sql.ErrNoRows {
+		c.Source = "unknown"
+		c.Verdict = "unknown"
+		c.Reason = "coverage read failed: " + err.Error()
+		c.CheckedAt = now
+		return c, err
+	}
+	if last.Valid {
+		t := last.Time
+		c.LastRefreshedAt = &t
+	}
+	c.LastSyncError = syncErr
+	switch {
+	case extractScrubMAK(link) != "":
+		c.Source = "optizmo_link"
+	case advertiserRows > 0:
+		c.Source = "rows_only"
+	default:
+		c.Source = "none"
+	}
+	return evaluateOfferSuppressionCoverage(c, now), nil
+}
+
+// loadOfferSuppressionDomains reads the advertiser DOMAIN list for an offer
+// (mailing_offer_suppression_domains — new 2026-11-26, written by the nightly
+// Optizmo sync from the zip's domain file). Hundreds of rows at most.
+func loadOfferSuppressionDomains(ctx context.Context, db dbQuerier, offerID string) (map[string]bool, error) {
+	rows, err := db.QueryContext(ctx, `SELECT domain FROM mailing_offer_suppression_domains WHERE offer_id = $1`, offerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var d string
+		if err := rows.Scan(&d); err != nil {
+			return nil, err
+		}
+		if d = strings.ToLower(strings.Trim(strings.TrimSpace(d), ".")); d != "" {
+			out[d] = true
+		}
+	}
+	return out, rows.Err()
+}
+
+// offerDomainSuppressed: the recipient domain or any parent domain is listed.
+func offerDomainSuppressed(domains map[string]bool, recipientDomain string) bool {
+	for _, d := range worker.OfferDomainSuffixes("x@" + recipientDomain) {
+		if domains[d] {
+			return true
+		}
+	}
+	return false
+}
+
+var offerCoverageStatus struct {
+	mu             sync.Mutex
+	plansChecked   int64
+	byVerdict      map[string]int64
+	refused        int64
+	domainWouldDen int64
+	domainDenied   int64
+	recent         map[string]offerSuppressionCoverage // offer_id → latest
+}
+
+const (
+	offerCoverageRecentMax = 200
+	offerCoverageHealthMax = 25
+)
+
+func recordOfferSuppressionCoverage(campaignID string, c offerSuppressionCoverage) {
+	c.CampaignID = campaignID
+	s := &offerCoverageStatus
+	s.mu.Lock()
+	s.plansChecked++
+	if s.byVerdict == nil {
+		s.byVerdict = map[string]int64{}
+		s.recent = map[string]offerSuppressionCoverage{}
+	}
+	s.byVerdict[c.Verdict]++
+	if c.Action == "refused" {
+		s.refused++
+	}
+	if _, ok := s.recent[c.OfferID]; !ok && len(s.recent) >= offerCoverageRecentMax {
+		for k := range s.recent { // bounded: drop an arbitrary entry
+			delete(s.recent, k)
+			break
+		}
+	}
+	s.recent[c.OfferID] = c
+	s.mu.Unlock()
+	log.Printf("[OfferSuppressionGate] campaign=%s offer=%s name=%q mode=%s verdict=%s action=%s advertiser_rows=%d total_rows=%d bloom=%t domains=%d age_h=%.1f source=%s reason=%q",
+		campaignID, c.OfferID, c.OfferName, c.Mode, c.Verdict, c.Action, c.AdvertiserRows, c.TotalRows, c.Bloom, c.Domains, c.AgeHours, c.Source, c.Reason)
+}
+
+func recordOfferDomainOutcome(mode worker.OfferSuppressionGateMode, wouldDeny, denied int) {
+	offerCoverageStatus.mu.Lock()
+	offerCoverageStatus.domainWouldDen += int64(wouldDeny)
+	offerCoverageStatus.domainDenied += int64(denied)
+	offerCoverageStatus.mu.Unlock()
+}
+
+// OfferSuppressionStatus is /health.offer_suppression: the gate mode, plan-time
+// coverage counters + latest verdict per offer, the send-worker counters, and
+// which offers have a Bloom loaded on THIS task (there was no read for that
+// before 2026-11-26 — only boot log lines).
+func OfferSuppressionStatus() map[string]interface{} {
+	s := &offerCoverageStatus
+	s.mu.Lock()
+	byVerdict := map[string]int64{}
+	for k, v := range s.byVerdict {
+		byVerdict[k] = v
+	}
+	recent := make([]offerSuppressionCoverage, 0, len(s.recent))
+	for _, c := range s.recent {
+		recent = append(recent, c)
+	}
+	out := map[string]interface{}{
+		"plans_checked":     s.plansChecked,
+		"by_verdict":        byVerdict,
+		"refused":           s.refused,
+		"domain_would_deny": s.domainWouldDen,
+		"domain_denied":     s.domainDenied,
+	}
+	s.mu.Unlock()
+	// /health is the ALB probe: keep the payload small — not-ok verdicts first,
+	// then newest, at most offerCoverageHealthMax entries.
+	sort.Slice(recent, func(i, j int) bool {
+		if (recent[i].Verdict == offerCoverageOK) != (recent[j].Verdict == offerCoverageOK) {
+			return recent[j].Verdict == offerCoverageOK
+		}
+		return recent[i].CheckedAt.After(recent[j].CheckedAt)
+	})
+	if len(recent) > offerCoverageHealthMax {
+		recent = recent[:offerCoverageHealthMax]
+	}
+	out["mode_env"] = strings.TrimSpace(os.Getenv("OFFER_SUPPRESSION_GATE"))
+	out["max_age_hours"] = offerSuppressionMaxAgeHours()
+	out["recent"] = recent
+	out["send_worker"] = worker.OfferSuppressionSendStatus()
+	if m := currentOfferSuppMgr.Load(); m != nil {
+		out["bloom"] = m.Stats()
+	} else {
+		out["bloom"] = nil
+	}
+	return out
 }

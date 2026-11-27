@@ -105,8 +105,12 @@ func (hc *HealthChecker) HandleHealth(w http.ResponseWriter, r *http.Request) {
 		// Subscriber preferences: mode (shadow|enforce), loaded rows, and
 		// would_skip / skipped keyed "<site>.<reason>" (site = planner,
 		// send_worker, clickdrip). Shadow never changes a send.
-		"preferences":      preferencesHealth(),
-		"preferences_page": PreferencesPageStatus(),
+		"preferences": preferencesHealth(),
+		// Advertiser (offer) suppression: gate mode (off|report|block), plan-time
+		// coverage verdicts per offer, send-worker counters, and which offers have
+		// a Bloom loaded on THIS task (offer_gate.go OfferSuppressionStatus).
+		"offer_suppression": OfferSuppressionStatus(),
+		"preferences_page":  PreferencesPageStatus(),
 		// Click-drip send-time suppression check (compliance fix 2026-09-11).
 		"clickdrip_suppression": worker.ClickDripSuppressionStatus(),
 		// SES webhook ingest health — non-zero failed/rejected/engagement_failed

@@ -796,13 +796,24 @@ func planPMTAAudience(
 	// (no Optizmo sync, or load failure) must use the DB set, otherwise
 	// their offer-level suppressions are silently skipped at planning time.
 	useBloomForOffer := offerID != "" && offerSuppMgrRef != nil && offerSuppMgrRef.HasBloom(offerID)
+	// 2026-11-26 (brain #39180): the DB set is loaded for EVERY offer, Bloom or
+	// not — a Bloom is a point-in-time copy of the advertiser file, so rows
+	// written after it was built (cleanse imports, uploads, conversions) only
+	// apply through the DB set. Suppressed = DB row OR Bloom hit. Kill switch
+	// OFFER_SUPPRESSION_LEGACY_BLOOM=1 restores "Bloom loaded → skip the DB".
+	loadOfferDBSet := offerID != "" && (!useBloomForOffer || !worker.OfferSuppressionLegacyBloom())
 	offerSuppSet := make(map[string]bool)
-	if offerID != "" && !useBloomForOffer {
+	offerAdvertiserRows := 0 // rows that are advertiser data (not our own conversion ledger)
+	if loadOfferDBSet {
+		type offerSuppRow struct {
+			sid        string
+			advertiser bool
+		}
 		osRows, osQErr := db.QueryContext(ctx,
-			`SELECT subscriber_id::text FROM mailing_offer_suppressions WHERE offer_id = $1`, offerID)
-		osIDs, osErr := dbscan.Query(osRows, osQErr, func(r dbscan.Rows) (string, error) {
-			var sid string
-			return sid, r.Scan(&sid)
+			`SELECT subscriber_id::text, COALESCE(reason, '') <> 'converted' FROM mailing_offer_suppressions WHERE offer_id = $1`, offerID)
+		osIDs, osErr := dbscan.Query(osRows, osQErr, func(r dbscan.Rows) (offerSuppRow, error) {
+			var row offerSuppRow
+			return row, r.Scan(&row.sid, &row.advertiser)
 		})
 		if osErr != nil {
 			// FAIL CLOSED (mirrors REQ-002 below): a failed or cut-short read is
@@ -810,16 +821,60 @@ func planPMTAAudience(
 			// offer-suppressed subscribers.
 			return pmtaAudiencePlan{}, fmt.Errorf("load offer suppressions for offer %s: %w (fail-closed: offer suppression cannot be enforced)", offerID, osErr)
 		}
-		for _, sid := range osIDs {
-			offerSuppSet[sid] = true
+		for _, row := range osIDs {
+			offerSuppSet[row.sid] = true
+			if row.advertiser {
+				offerAdvertiserRows++
+			}
 		}
 		if len(offerSuppSet) > 0 {
-			log.Printf("[PlanAudience] loaded %d offer-level suppressions for offer %s (DB fallback)", len(offerSuppSet), offerID)
+			log.Printf("[PlanAudience] loaded %d offer-level suppressions for offer %s (DB set, bloom=%t)", len(offerSuppSet), offerID, useBloomForOffer)
 		}
-	} else if useBloomForOffer {
-		log.Printf("[PlanAudience] using Bloom filter for offer %s suppression checks", offerID)
+	}
+	if useBloomForOffer {
+		log.Printf("[PlanAudience] using Bloom filter for offer %s suppression checks (in addition to the DB set: %t)", offerID, loadOfferDBSet)
 	}
 	log.Printf("[PlanAudience] offer suppressions loaded in %v", time.Since(planStart))
+
+	// Advertiser suppression coverage + domain list (offer_gate.go). Mode off →
+	// nothing read, nothing changes. report → logged, counted, plan warning,
+	// mails. block → a no-data / stale offer refuses the plan, domain list denies.
+	offerGateMode := worker.OfferGateOff
+	var offerCoverage offerSuppressionCoverage
+	var offerSuppDomains map[string]bool
+	offerDomainWouldDeny := 0
+	if offerID != "" {
+		offerGateMode = worker.CurrentOfferSuppressionGateMode(ctx, db, orgID)
+	}
+	if offerGateMode != worker.OfferGateOff {
+		var bloomElems uint64
+		if useBloomForOffer {
+			bloomElems = offerSuppMgrRef.BloomElements(offerID)
+		}
+		var covErr error
+		offerCoverage, covErr = loadOfferSuppressionCoverage(ctx, db, offerID, offerAdvertiserRows, len(offerSuppSet), useBloomForOffer, bloomElems, offerGateMode, time.Now())
+		if covErr != nil && offerGateMode == worker.OfferGateBlock {
+			return pmtaAudiencePlan{}, fmt.Errorf("offer suppression gate (block): coverage read for offer %s failed: %w (fail-closed)", offerID, covErr)
+		}
+		offerSuppDomains, covErr = loadOfferSuppressionDomains(ctx, db, offerID)
+		if covErr != nil {
+			if offerGateMode == worker.OfferGateBlock {
+				return pmtaAudiencePlan{}, fmt.Errorf("offer suppression gate (block): domain list read for offer %s failed: %w (fail-closed)", offerID, covErr)
+			}
+			log.Printf("[OfferSuppressionGate] campaign=%s offer=%s domain list read failed (report mode, continuing): %v", input.CampaignID, offerID, covErr)
+		}
+		offerCoverage.Domains = len(offerSuppDomains)
+		if refuse := offerCoverage.refuses(); refuse {
+			offerCoverage.Action = "refused"
+		} else {
+			offerCoverage.Action = "mailed"
+		}
+		recordOfferSuppressionCoverage(input.CampaignID, offerCoverage)
+		if offerCoverage.Action == "refused" {
+			return pmtaAudiencePlan{}, fmt.Errorf("offer suppression gate (block): offer %s (%s) %s — campaign plan refused; to mail anyway set agent_lane_modes offer_suppression_gate to shadow (report) or OFFER_SUPPRESSION_GATE=off",
+				offerID, offerCoverage.OfferName, offerCoverage.Reason)
+		}
+	}
 
 	// Derive brand root once for this campaign — the planner iterates over
 	// millions of candidates in qualifyEmail, so computing this per-email
@@ -872,6 +927,14 @@ func planPMTAAudience(
 		}
 		planWarnSeen[key] = true
 		planWarnings = append(planWarnings, w)
+	}
+	if offerCoverage.Verdict != "" && offerCoverage.Verdict != offerCoverageOK {
+		addPlanWarning(pmtaPlanWarning{
+			Code:      planWarnOfferSuppressionCoverage,
+			Scope:     "offer",
+			SegmentID: offerID,
+			Detail:    offerCoverage.Reason + " (mode=" + string(offerGateMode) + ", action=" + offerCoverage.Action + ")",
+		})
 	}
 
 	exclusionSegEmails, exclusionSegWarnings, err := loadExclusionSegmentEmails(ctx, db, input.ExclusionSegments)
@@ -1052,13 +1115,21 @@ func planPMTAAudience(
 			}
 		}
 
-		// Offer suppression: Bloom filter O(1) or DB set fallback
+		// Offer suppression: DB row OR Bloom hit (see the load above).
+		if offerSuppSet[subID] {
+			return deny("offer_suppression")
+		}
 		if useBloomForOffer {
 			if suppressed, avail := offerSuppMgrRef.IsSuppressed(offerID, emailLower); avail && suppressed {
 				return deny("offer_suppression")
 			}
-		} else if offerSuppSet[subID] {
-			return deny("offer_suppression")
+		}
+		// Advertiser domain list: block → deny; report → count only.
+		if len(offerSuppDomains) > 0 && offerDomainSuppressed(offerSuppDomains, domain) {
+			if offerGateMode == worker.OfferGateBlock {
+				return deny("offer_domain_suppression")
+			}
+			offerDomainWouldDeny++
 		}
 
 		hash := md5.Sum([]byte(emailLower))
@@ -1998,6 +2069,12 @@ func planPMTAAudience(
 		len(seenEmails), sdsFilteredRecent24h, sdsFilteredCold,
 		touchPolicyFiltered, map[string]int(touchPolicy),
 		sdsSelectedEngaged, sdsSelectedProbe, selectedTotal, reserveTotal, reserveMult)
+
+	if len(offerSuppDomains) > 0 {
+		recordOfferDomainOutcome(offerGateMode, offerDomainWouldDeny, suppressionReasons["offer_domain_suppression"])
+		log.Printf("[OfferSuppressionGate] campaign=%s offer=%s mode=%s domains=%d domain_would_deny=%d domain_denied=%d",
+			input.CampaignID, offerID, offerGateMode, len(offerSuppDomains), offerDomainWouldDeny, suppressionReasons["offer_domain_suppression"])
+	}
 
 	// Async backfill: write ISP to subscribers that don't have it set yet.
 	if len(ispBackfill) > 0 {

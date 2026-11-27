@@ -2186,37 +2186,12 @@ func (p *SendWorkerPool) processItem(item QueueItem) error {
 		}
 	}
 
-	// Offer-level suppression — Bloom filter first (O(1)), DB fallback for false positives
+	// Offer-level suppression: DB row ALWAYS checked, Bloom hit also suppresses,
+	// advertiser domain list in block mode (offer_suppression_gate.go).
 	if item.OfferID != uuid.Nil {
-		offerIDStr := item.OfferID.String()
-		skipOffer := false
-
-		if p.offerSuppChecker != nil {
-			if suppressed, avail := p.offerSuppChecker.IsSuppressed(offerIDStr, item.Email); avail {
-				if suppressed {
-					// Bloom says maybe-suppressed; verify with DB to avoid false positives
-					var dbConfirmed bool
-					p.db.QueryRowContext(ctx,
-						`SELECT EXISTS(SELECT 1 FROM mailing_offer_suppressions WHERE offer_id=$1 AND subscriber_id=$2)`,
-						item.OfferID, item.SubscriberID).Scan(&dbConfirmed)
-					skipOffer = dbConfirmed
-				}
-				// Bloom says definitely not suppressed: skip DB query entirely
-			} else {
-				// No Bloom available for this offer: full DB check
-				p.db.QueryRowContext(ctx,
-					`SELECT EXISTS(SELECT 1 FROM mailing_offer_suppressions WHERE offer_id=$1 AND subscriber_id=$2)`,
-					item.OfferID, item.SubscriberID).Scan(&skipOffer)
-			}
-		} else {
-			p.db.QueryRowContext(ctx,
-				`SELECT EXISTS(SELECT 1 FROM mailing_offer_suppressions WHERE offer_id=$1 AND subscriber_id=$2)`,
-				item.OfferID, item.SubscriberID).Scan(&skipOffer)
-		}
-
-		if skipOffer {
+		if skipOffer, why := p.offerSuppressedAtSend(ctx, item.OfferID, item.SubscriberID, item.Email); skipOffer {
 			atomic.AddInt64(&p.totalSkipped, 1)
-			return p.markSkipped(ctx, item.ID, "offer_suppressed")
+			return p.markSkipped(ctx, item.ID, why)
 		}
 	}
 

@@ -6,8 +6,10 @@ import (
 	"context"
 	"crypto/md5"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -19,6 +21,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 )
 
 // OptizmoHandlers provides HTTP handlers for Optizmo list scrub management.
@@ -228,6 +231,8 @@ func (h *OptizmoHandlers) runInlineScrub(jobID, offerID, offerName, optizmoLink 
 			}
 		}
 	}
+
+	storeOfferSuppressionDomains(ctx, h.db, offerID, dlResult, "job "+jobID)
 
 	if dlResult.FileLineCount == 0 {
 		h.db.ExecContext(ctx,
@@ -642,29 +647,9 @@ func (h *OptizmoHandlers) HandleGetScrubStatus(w http.ResponseWriter, r *http.Re
 	respondJSON(w, http.StatusOK, resp)
 }
 
-// ---------------------------------------------------------------------------
-// CheckOfferCompliance — campaign deployment gate
-// ---------------------------------------------------------------------------
-
-func (h *OptizmoHandlers) CheckOfferCompliance(ctx context.Context, offerID uuid.UUID) (bool, string) {
-	var status sql.NullString
-	err := h.db.QueryRowContext(ctx,
-		`SELECT optizmo_status FROM mailing_offers WHERE id = $1`, offerID,
-	).Scan(&status)
-	if err != nil {
-		return true, ""
-	}
-	if !status.Valid || status.String == "" || status.String == "not_scrubbed" {
-		return false, "Optizmo compliance scrub required before deployment"
-	}
-	if status.String == "scrub_pending" {
-		return false, "Optizmo scrub is still in progress"
-	}
-	if status.String == "scrub_failed" {
-		return false, "Optizmo scrub failed — retry or cancel before deploying"
-	}
-	return true, ""
-}
+// CheckOfferCompliance (optizmo_status-based deploy gate) was removed
+// 2026-11-26: it had no caller. Plan-time enforcement is the advertiser
+// suppression coverage gate (offer_gate.go, planPMTAAudience).
 
 // ---------------------------------------------------------------------------
 // Optizmo Mailer API Download (package-level, shared by handlers and workers)
@@ -675,9 +660,124 @@ func (h *OptizmoHandlers) CheckOfferCompliance(ctx context.Context, offerID uuid
 // (one MD5 per line) to avoid loading 10M+ entries into Go memory.
 type optizmoDownloadResult struct {
 	HashFilePath string // temp file with one MD5 hash per line
-	FileLineCount int
+	FileLineCount int // hash lines written (MD5 + hashed emails)
 	ValidMD5Count int
-	NonMD5Count   int
+	NonMD5Count   int // plaintext emails, hashed
+	// Every zip entry is read (2026-11-26): before, only one file was parsed
+	// and a second list or the domain file was dropped. Lines are classified
+	// by CONTENT: 32-hex = MD5, contains '@' = email, otherwise a bare domain
+	// goes to Domains (the advertiser's do-not-mail domain list).
+	FilesRead   []string
+	Domains     []string
+	DomainLines int
+	Unparsed    int
+}
+
+// optizmoMaxDomains bounds the in-memory domain list (Ignite lists carried 243
+// on 2026-11-26).
+const optizmoMaxDomains = 100_000
+
+// classifyOptizmoLine returns ("md5"|"email"|"domain"|"", normalized value).
+func classifyOptizmoLine(lower string) (string, string) {
+	if isHexMD5(lower) {
+		return "md5", lower
+	}
+	if strings.Contains(lower, "@") {
+		if e := extractEmail(lower); strings.Contains(e, "@") {
+			return "email", e
+		}
+		return "", ""
+	}
+	d := strings.Trim(strings.Trim(lower, "\"'"), ".")
+	if isLikelyDomain(d) {
+		return "domain", d
+	}
+	return "", ""
+}
+
+func isLikelyDomain(d string) bool {
+	if len(d) < 4 || len(d) > 253 || !strings.Contains(d, ".") {
+		return false
+	}
+	for _, c := range d {
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-') {
+			return false
+		}
+	}
+	tld := d[strings.LastIndex(d, ".")+1:]
+	if len(tld) < 2 {
+		return false
+	}
+	for _, c := range tld {
+		if c < 'a' || c > 'z' {
+			return false
+		}
+	}
+	return true
+}
+
+// parseOptizmoZip reads EVERY regular file in the archive into the hash file
+// (and the domain list). Pure over the zip reader — unit-tested.
+func parseOptizmoZip(files []*zip.File, hashWriter *bufio.Writer, result *optizmoDownloadResult, logPrefix string) error {
+	seenDomain := map[string]bool{}
+	var rawSamples []string
+	for _, f := range files {
+		name := f.Name
+		if f.FileInfo().IsDir() || strings.HasPrefix(name, "__MACOSX/") || strings.HasPrefix(baseName(name), "._") {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return fmt.Errorf("open zip entry %s: %w", name, err)
+		}
+		result.FilesRead = append(result.FilesRead, name)
+		scanner := bufio.NewScanner(rc)
+		scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			kind, val := classifyOptizmoLine(strings.ToLower(line))
+			switch kind {
+			case "md5":
+				result.ValidMD5Count++
+				result.FileLineCount++
+				hashWriter.WriteString(val)
+				hashWriter.WriteByte('\n')
+			case "email":
+				result.NonMD5Count++
+				result.FileLineCount++
+				hashWriter.WriteString(md5Hash(val))
+				hashWriter.WriteByte('\n')
+			case "domain":
+				result.DomainLines++
+				if !seenDomain[val] && len(result.Domains) < optizmoMaxDomains {
+					seenDomain[val] = true
+					result.Domains = append(result.Domains, val)
+				}
+			default:
+				result.Unparsed++
+			}
+			if len(rawSamples) < 3 {
+				rawSamples = append(rawSamples, fmt.Sprintf("%q", line))
+			}
+		}
+		scanErr := scanner.Err()
+		rc.Close()
+		if scanErr != nil {
+			return fmt.Errorf("read zip entry %s: %w", name, scanErr)
+		}
+	}
+	log.Printf("[Optizmo] %s: RAW first entries: %s", logPrefix, strings.Join(rawSamples, " | "))
+	return nil
+}
+
+func baseName(p string) string {
+	if i := strings.LastIndex(p, "/"); i >= 0 {
+		return p[i+1:]
+	}
+	return p
 }
 
 // downloadOptizmoHashesPkg uses the Optizmo Mailer API (2-step flow) to download
@@ -821,31 +921,6 @@ func downloadOptizmoHashesPkg(ctx context.Context, token, logPrefix, optizmoLink
 		return nil, fmt.Errorf("zip archive is empty")
 	}
 
-	var suppressionFile *zip.File
-	for _, f := range zipReader.File {
-		lower := strings.ToLower(f.Name)
-		if strings.Contains(lower, "suppression_list") || strings.Contains(lower, "optout") {
-			suppressionFile = f
-			break
-		}
-	}
-	if suppressionFile == nil {
-		suppressionFile = zipReader.File[0]
-		for _, f := range zipReader.File[1:] {
-			if f.UncompressedSize64 > suppressionFile.UncompressedSize64 {
-				suppressionFile = f
-			}
-		}
-	}
-
-	log.Printf("[Optizmo] %s: extracting %s (%d MB uncompressed)", logPrefix, suppressionFile.Name, suppressionFile.UncompressedSize64/1024/1024)
-
-	rc, err := suppressionFile.Open()
-	if err != nil {
-		return nil, fmt.Errorf("open zip entry %s: %w", suppressionFile.Name, err)
-	}
-	defer rc.Close()
-
 	// Write hashes to a temp file on disk instead of a Go map.
 	// For a 10M-entry file this uses ~330 MB on disk but only ~32 KB in RAM.
 	hashFile, err := os.CreateTemp("", "optizmo-hashes-*.txt")
@@ -853,36 +928,13 @@ func downloadOptizmoHashesPkg(ctx context.Context, token, logPrefix, optizmoLink
 		return nil, fmt.Errorf("create hash temp file: %w", err)
 	}
 	hashWriter := bufio.NewWriterSize(hashFile, 256*1024)
-
 	result := &optizmoDownloadResult{HashFilePath: hashFile.Name()}
-	var rawSamples []string
 
-	scanner := bufio.NewScanner(rc)
-	scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		lower := strings.ToLower(line)
-		result.FileLineCount++
-
-		var hash string
-		if isHexMD5(lower) {
-			result.ValidMD5Count++
-			hash = lower
-		} else {
-			result.NonMD5Count++
-			hash = md5Hash(extractEmail(lower))
-		}
-		hashWriter.WriteString(hash)
-		hashWriter.WriteByte('\n')
-
-		if len(rawSamples) < 3 {
-			rawSamples = append(rawSamples, fmt.Sprintf("%q", line))
-		}
+	if err := parseOptizmoZip(zipReader.File, hashWriter, result, logPrefix); err != nil {
+		hashFile.Close()
+		os.Remove(hashFile.Name())
+		return nil, err
 	}
-
 	if err := hashWriter.Flush(); err != nil {
 		hashFile.Close()
 		os.Remove(hashFile.Name())
@@ -890,9 +942,9 @@ func downloadOptizmoHashesPkg(ctx context.Context, token, logPrefix, optizmoLink
 	}
 	hashFile.Close()
 
-	log.Printf("[Optizmo] %s: parsed %d entries (%d valid MD5, %d non-MD5) → %s",
-		logPrefix, result.FileLineCount, result.ValidMD5Count, result.NonMD5Count, result.HashFilePath)
-	log.Printf("[Optizmo] %s: RAW first entries: %s", logPrefix, strings.Join(rawSamples, " | "))
+	log.Printf("[Optizmo] %s: parsed %d files %v: %d hash entries (%d MD5, %d emails), %d domain lines (%d distinct), %d unparsed → %s",
+		logPrefix, len(result.FilesRead), result.FilesRead, result.FileLineCount, result.ValidMD5Count, result.NonMD5Count,
+		result.DomainLines, len(result.Domains), result.Unparsed, result.HashFilePath)
 
 	return result, nil
 }
@@ -968,7 +1020,7 @@ func matchAndSuppressSubscribers(ctx context.Context, db *sql.DB, offerID string
 	var audienceCount int
 	err = tx.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM mailing_subscribers
-		 WHERE organization_id = $1 AND status = 'confirmed'`, defaultOrgID,
+		 WHERE organization_id = $1 AND `+optizmoMailableStatusSQL, defaultOrgID,
 	).Scan(&audienceCount)
 	if err != nil {
 		return 0, 0, nil, fmt.Errorf("count audience: %w", err)
@@ -990,32 +1042,133 @@ func matchAndSuppressSubscribers(ctx context.Context, db *sql.DB, offerID string
 	return audienceCount, suppressedCount, matches, nil
 }
 
-// matchAndSuppressFromHashFile is the streaming variant of matchAndSuppressSubscribers.
-// Instead of accepting a Go map, it reads hashes from a file on disk (one MD5
-// per line) and streams them into a Postgres temp table in batches. Peak Go
-// memory: ~32 KB regardless of file size. This is critical for large Optizmo
-// files (10M+ entries, 327 MB) that would OOM a 1 GB container if loaded into
-// a Go map.
+// storeOfferSuppressionDomains replaces the offer's Optizmo-sourced domain list
+// (mailing_offer_suppression_domains, source 'optizmo') with the one parsed
+// from this download — only when the zip actually carried domain lines, so a
+// list without a domain file never wipes an existing one. Non-fatal: a failure
+// (e.g. table not yet migrated) is logged and the hash match proceeds.
+func storeOfferSuppressionDomains(ctx context.Context, db *sql.DB, offerID string, dl *optizmoDownloadResult, logPrefix string) {
+	if dl == nil || dl.DomainLines == 0 {
+		return
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		log.Printf("[Optizmo] %s: domain list not stored (begin: %v)", logPrefix, err)
+		return
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM mailing_offer_suppression_domains WHERE offer_id = $1::uuid AND source = 'optizmo'`, offerID); err != nil {
+		log.Printf("[Optizmo] %s: domain list not stored (delete: %v)", logPrefix, err)
+		return
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO mailing_offer_suppression_domains (offer_id, domain, source)
+		 SELECT $1::uuid, d, 'optizmo' FROM unnest($2::text[]) AS d
+		 ON CONFLICT (offer_id, domain) DO NOTHING`, offerID, pq.Array(dl.Domains)); err != nil {
+		log.Printf("[Optizmo] %s: domain list not stored (insert: %v)", logPrefix, err)
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		log.Printf("[Optizmo] %s: domain list not stored (commit: %v)", logPrefix, err)
+		return
+	}
+	log.Printf("[Optizmo] %s: stored %d advertiser suppression domains", logPrefix, len(dl.Domains))
+}
+
+// optizmoMailableStatusSQL is the send path's own subscriber eligibility
+// predicate — planPMTAAudience selects `sub.status IN ('active','confirmed')`
+// (pmta_campaign_planner.go, list + SDS paths) and segments build on the same
+// predicate (segmentation/criteria_v2.go). Before 2026-11-26 the matcher used
+// status = 'confirmed' only, so an 'active' subscriber on the advertiser file
+// could be mailed unmatched. Pinned by TestOptizmoMatcherUsesSendPathStatuses.
+const optizmoMailableStatusSQL = `status IN ('active','confirmed')`
+
+// errOfferMatchBusy: another task/goroutine holds this offer's match lock.
+var errOfferMatchBusy = errors.New("offer suppression match already running for this offer on another task (advisory lock held)")
+
+// tryOfferMatchLock takes the per-offer session advisory lock on a DEDICATED
+// connection — it lives exactly as long as that session, so a crashed or
+// bounced task releases it with its connection. Both ECS tasks run the nightly
+// sync; before 2026-11-26 nothing stopped them matching the same offer at the
+// same time (Ethos: one run hit the 600 s statement timeout on shard 0 waiting
+// on the other's uncommitted rows every night 11-21..11-27; Autosaver 11-27:
+// "could not serialize access").
+func tryOfferMatchLock(ctx context.Context, conn *sql.Conn, offerID string) (bool, error) {
+	var ok bool
+	err := conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock(hashtextextended('optizmo_match:' || $1, 0))`, offerID).Scan(&ok)
+	return ok, err
+}
+
+func unlockOfferMatch(conn *sql.Conn, offerID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_unlock(hashtextextended('optizmo_match:' || $1, 0))`, offerID); err != nil {
+		// conn.Close() would hand this session back to the pool with the lock
+		// still held, and every later attempt on both tasks would skip the
+		// offer as "busy" until the pooled session happened to be recycled.
+		// Returning driver.ErrBadConn from Raw discards the session instead,
+		// which is what releases the lock.
+		_ = conn.Raw(func(interface{}) error { return driver.ErrBadConn })
+		log.Printf("[Optizmo] offer %s: advisory unlock failed — session discarded to release the lock: %v", offerID, err)
+	}
+}
+
+// matchAndSuppressFromHashFile is the streaming variant of matchAndSuppressSubscribers
+// for callers that do not already hold the offer's match lock (the inline scrub
+// handler). It takes a dedicated connection + the lock, then runs
+// matchAndSuppressOnConn. errOfferMatchBusy when another run holds it.
 func matchAndSuppressFromHashFile(ctx context.Context, db *sql.DB, offerID, hashFilePath string) (int, int, []optizmoMatch, error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return 0, 0, nil, fmt.Errorf("dedicated connection: %w", err)
+	}
+	defer conn.Close()
+	ok, err := tryOfferMatchLock(ctx, conn, offerID)
+	if err != nil {
+		return 0, 0, nil, fmt.Errorf("offer match lock: %w", err)
+	}
+	if !ok {
+		return 0, 0, nil, errOfferMatchBusy
+	}
+	defer unlockOfferMatch(conn, offerID)
+	return matchAndSuppressOnConn(ctx, conn, offerID, hashFilePath, true)
+}
+
+// matchAndSuppressOnConn streams the hash file into a SESSION temp table on the
+// caller's dedicated connection (caller holds the offer lock) and matches it
+// shard by shard, each shard committed on its own (autocommit) with a
+// checkpoint in mailing_optizmo_match_progress — see suppressShardsResumable.
+// Peak Go memory ~32 KB plus the matches slice when collect=true.
+//
+// Before 2026-11-26 the whole offer was ONE REPEATABLE READ transaction: the
+// 7.88M-hash Ethos list needed ~2 h of shards, the nightly cycle's 2 h context
+// cancelled it at shard 157-174 every night (11-21..11-26, "canceling statement
+// due to user request") and the rollback threw every shard away — Ethos has had
+// no new matched row since 2026-11-07.
+func matchAndSuppressOnConn(ctx context.Context, conn *sql.Conn, offerID, hashFilePath string, collect bool) (int, int, []optizmoMatch, error) {
 	f, err := os.Open(hashFilePath)
 	if err != nil {
 		return 0, 0, nil, fmt.Errorf("open hash file: %w", err)
 	}
 	defer f.Close()
 
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
-	if err != nil {
-		return 0, 0, nil, fmt.Errorf("begin tx: %w", err)
+	// Session state must not leak back into the pool with this connection.
+	defer func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		conn.ExecContext(cctx, `DROP TABLE IF EXISTS _optizmo_hashes`)
+		conn.ExecContext(cctx, `RESET statement_timeout`)
+	}()
+
+	// Per-statement budget for the temp-table work and each shard.
+	if _, err := conn.ExecContext(ctx, `SET statement_timeout = '600s'`); err != nil {
+		return 0, 0, nil, fmt.Errorf("set statement_timeout: %w", err)
 	}
-	defer tx.Rollback()
-
-	// Raise statement timeout for the entire transaction — 10M-row temp table
-	// operations (inserts, index, JOIN) can exceed the default timeout.
-	tx.ExecContext(ctx, `SET LOCAL statement_timeout = '600s'`)
-
-	_, err = tx.ExecContext(ctx,
-		`CREATE TEMP TABLE _optizmo_hashes (hash VARCHAR(32) NOT NULL) ON COMMIT DROP`)
-	if err != nil {
+	if _, err := conn.ExecContext(ctx, `DROP TABLE IF EXISTS _optizmo_hashes`); err != nil {
+		return 0, 0, nil, fmt.Errorf("drop stale temp table: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TEMP TABLE _optizmo_hashes (hash VARCHAR(32) NOT NULL)`); err != nil {
 		return 0, 0, nil, fmt.Errorf("create temp table: %w", err)
 	}
 
@@ -1023,25 +1176,24 @@ func matchAndSuppressFromHashFile(ctx context.Context, db *sql.DB, offerID, hash
 	const batchSize = 1000
 	batch := make([]string, 0, batchSize)
 	var hashCount int
-
 	flushBatch := func() error {
 		if len(batch) == 0 {
 			return nil
 		}
-		query := "INSERT INTO _optizmo_hashes (hash) VALUES "
+		var qb strings.Builder
+		qb.WriteString("INSERT INTO _optizmo_hashes (hash) VALUES ")
 		args := make([]interface{}, len(batch))
 		for i, h := range batch {
 			if i > 0 {
-				query += ","
+				qb.WriteByte(',')
 			}
-			query += fmt.Sprintf("($%d)", i+1)
+			fmt.Fprintf(&qb, "($%d)", i+1)
 			args[i] = h
 		}
-		_, err := tx.ExecContext(ctx, query, args...)
+		_, err := conn.ExecContext(ctx, qb.String(), args...)
 		batch = batch[:0]
 		return err
 	}
-
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		h := strings.TrimSpace(scanner.Text())
@@ -1056,49 +1208,152 @@ func matchAndSuppressFromHashFile(ctx context.Context, db *sql.DB, offerID, hash
 			}
 		}
 	}
+	if err := scanner.Err(); err != nil {
+		return 0, 0, nil, fmt.Errorf("read hash file: %w", err)
+	}
 	if err := flushBatch(); err != nil {
 		return 0, 0, nil, fmt.Errorf("bulk insert hashes (final): %w", err)
 	}
-
 	log.Printf("[Optizmo] streamed %d hashes into temp table from %s", hashCount, hashFilePath)
 
-	// Index the temp table for faster JOIN. Use a savepoint so that if the
-	// CREATE INDEX hits the statement timeout, we rollback only the index
-	// attempt rather than aborting the entire transaction.
-	tx.ExecContext(ctx, "SAVEPOINT before_idx")
-	_, err = tx.ExecContext(ctx, `SET LOCAL statement_timeout = '600s'`)
-	if err != nil {
-		log.Printf("[Optizmo] warning: could not raise statement_timeout: %v", err)
+	if _, err := conn.ExecContext(ctx, `CREATE INDEX ON _optizmo_hashes (hash)`); err != nil {
+		log.Printf("[Optizmo] warning: could not index temp table: %v", err)
 	}
-	_, err = tx.ExecContext(ctx, `CREATE INDEX ON _optizmo_hashes (hash)`)
-	if err != nil {
-		log.Printf("[Optizmo] warning: could not index temp table: %v — rolling back savepoint", err)
-		tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT before_idx")
+	// Temp tables are never auto-analyzed; without stats the per-shard join
+	// plans blind against a multi-million-row table.
+	if _, err := conn.ExecContext(ctx, `ANALYZE _optizmo_hashes`); err != nil {
+		log.Printf("[Optizmo] warning: could not analyze temp table: %v", err)
 	}
-	tx.ExecContext(ctx, "RELEASE SAVEPOINT before_idx")
 
 	var audienceCount int
-	err = tx.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM mailing_subscribers
-		 WHERE organization_id = $1 AND status = 'confirmed'`, defaultOrgID,
-	).Scan(&audienceCount)
-	if err != nil {
+	if err := conn.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM mailing_subscribers WHERE organization_id = $1 AND `+optizmoMailableStatusSQL, defaultOrgID,
+	).Scan(&audienceCount); err != nil {
 		return 0, 0, nil, fmt.Errorf("count audience: %w", err)
 	}
 
-	suppressedCount, matches, err := suppressMatchedShards(ctx, tx, offerID)
+	suppressedCount, matches, err := suppressShardsResumable(ctx, conn, offerID, collect)
 	if err != nil {
-		return audienceCount, 0, nil, err
+		return audienceCount, suppressedCount, nil, err
 	}
-
-	if err := tx.Commit(); err != nil {
-		return audienceCount, 0, nil, fmt.Errorf("commit tx: %w", err)
-	}
-
-	log.Printf("[Optizmo] DB-side matching (streamed): %d audience, %d suppressed (%d hashes from file)",
+	log.Printf("[Optizmo] DB-side matching (streamed, per-shard commit): %d audience, %d newly suppressed (%d hashes from file)",
 		audienceCount, suppressedCount, hashCount)
-
 	return audienceCount, suppressedCount, matches, nil
+}
+
+// optizmoShardSQL matches one physical block range of mailing_subscribers
+// against _optizmo_hashes and inserts the suppressions. Idempotent: ON CONFLICT
+// (offer_id, subscriber_id) DO NOTHING, so a re-run of a shard (crash between
+// the shard and its checkpoint) inserts nothing twice.
+const optizmoShardSQL = `
+			WITH m AS (
+				SELECT s.id, LOWER(TRIM(s.email)) AS email, MD5(LOWER(TRIM(s.email))) AS hash
+				FROM mailing_subscribers s
+				INNER JOIN _optizmo_hashes h ON h.hash = MD5(LOWER(TRIM(s.email)))
+				WHERE s.ctid >= $3::tid AND s.ctid < $4::tid
+				  AND s.organization_id = $1::uuid AND s.` + optizmoMailableStatusSQL + `
+			), ins AS (
+				INSERT INTO mailing_offer_suppressions
+					(organization_id, offer_id, subscriber_id, email_hash, reason, source, suppressed_at)
+				SELECT $1::uuid, $2::uuid, m.id, m.hash, 'optizmo', 'optizmo_scrub', NOW() FROM m
+				ON CONFLICT (offer_id, subscriber_id) DO NOTHING
+				RETURNING 1
+			)
+			SELECT m.id, m.email, m.hash, (SELECT COUNT(*) FROM ins) FROM m`
+
+// optizmoCheckpointFreshness: a checkpoint younger than this is resumed; older
+// = tonight's run starts from block 0 again. Same 20 h the nightly scheduler
+// uses to call an offer "synced today".
+const optizmoCheckpointFreshness = "20 hours"
+
+// suppressShardsResumable runs the shard loop on a dedicated connection, each
+// shard in autocommit, recording next_shard in mailing_optizmo_match_progress
+// after every shard and deleting the row on completion. A bounce, a cancel or a
+// deadline leaves the committed shards in place; the next attempt within 20 h
+// resumes at next_shard with the SAME block step (stored), and covers blocks
+// added since (loop runs until shard*step passes the current table size).
+// Trade-off vs the old single snapshot: a row whose ctid moves into an
+// already-processed range mid-run is caught by the next nightly pass, not this
+// one. If the progress table is absent the run still commits per shard, it just
+// cannot resume.
+func suppressShardsResumable(ctx context.Context, conn *sql.Conn, offerID string, collect bool) (int, []optizmoMatch, error) {
+	var pages int64
+	if err := conn.QueryRowContext(ctx,
+		`SELECT pg_relation_size('mailing_subscribers') / current_setting('block_size')::bigint`,
+	).Scan(&pages); err != nil {
+		return 0, nil, fmt.Errorf("bulk suppress table size: %w", err)
+	}
+	step := pages/suppressShardCount + 1
+	start := int64(0)
+	var storedStep, storedNext int64
+	var fresh bool
+	err := conn.QueryRowContext(ctx,
+		`SELECT shard_step, next_shard, updated_at > NOW() - interval '`+optizmoCheckpointFreshness+`'
+		   FROM mailing_optizmo_match_progress WHERE offer_id = $1::uuid`, offerID).Scan(&storedStep, &storedNext, &fresh)
+	progressOK := err == nil || errors.Is(err, sql.ErrNoRows)
+	if err == nil && fresh && storedStep > 0 {
+		step, start = storedStep, storedNext
+		log.Printf("[Optizmo] offer %s: RESUMING match at shard %d (step %d blocks)", offerID, start, step)
+	} else if !progressOK {
+		log.Printf("[Optizmo] offer %s: no checkpoint table (%v) — per-shard commits, no resume", offerID, err)
+	}
+	if progressOK {
+		if _, err := conn.ExecContext(ctx, `
+			INSERT INTO mailing_optizmo_match_progress (offer_id, shard_step, next_shard, started_at, updated_at)
+			VALUES ($1::uuid, $2, $3, NOW(), NOW())
+			ON CONFLICT (offer_id) DO UPDATE SET shard_step = EXCLUDED.shard_step, next_shard = EXCLUDED.next_shard,
+				started_at = CASE WHEN EXCLUDED.next_shard = 0 THEN NOW() ELSE mailing_optizmo_match_progress.started_at END,
+				updated_at = NOW()`, offerID, step, start); err != nil {
+			log.Printf("[Optizmo] offer %s: checkpoint write failed (continuing without resume): %v", offerID, err)
+			progressOK = false
+		}
+	}
+
+	suppressed := 0
+	var matches []optizmoMatch
+	for shard := start; shard*step <= pages; shard++ {
+		if err := ctx.Err(); err != nil {
+			return suppressed, nil, fmt.Errorf("bulk suppress shard %d: %w (checkpoint kept; next attempt resumes)", shard, err)
+		}
+		lo := fmt.Sprintf("(%d,0)", shard*step)
+		hi := fmt.Sprintf("(%d,0)", (shard+1)*step)
+		rows, err := conn.QueryContext(ctx, optizmoShardSQL, defaultOrgID, offerID, lo, hi)
+		if err != nil {
+			return suppressed, nil, fmt.Errorf("bulk suppress shard %d: %w", shard, err)
+		}
+		first := true
+		for rows.Next() {
+			var m optizmoMatch
+			var inserted int
+			if err := rows.Scan(&m.ID, &m.Email, &m.Hash, &inserted); err != nil {
+				rows.Close()
+				return suppressed, nil, fmt.Errorf("bulk suppress shard %d scan: %w", shard, err)
+			}
+			if first {
+				suppressed += inserted
+				first = false
+			}
+			if collect {
+				matches = append(matches, m)
+			}
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return suppressed, nil, fmt.Errorf("bulk suppress shard %d: %w", shard, err)
+		}
+		if progressOK {
+			if _, err := conn.ExecContext(ctx,
+				`UPDATE mailing_optizmo_match_progress SET next_shard = $2, updated_at = NOW() WHERE offer_id = $1::uuid`,
+				offerID, shard+1); err != nil {
+				log.Printf("[Optizmo] offer %s: checkpoint update after shard %d failed: %v", offerID, shard, err)
+			}
+		}
+	}
+	if progressOK {
+		conn.ExecContext(ctx, `DELETE FROM mailing_optizmo_match_progress WHERE offer_id = $1::uuid`, offerID)
+	}
+	return suppressed, matches, nil
 }
 
 // suppressShardCount splits mailing_subscribers into physical block ranges. The join key,
@@ -1108,8 +1363,9 @@ func matchAndSuppressFromHashFile(ctx context.Context, db *sql.DB, offerID, hash
 // (0.8s per range, measured); a primary-key range takes 22s because ids are scattered.
 const suppressShardCount = 256
 
-// suppressMatchedShards matches the temp table _optizmo_hashes against confirmed
-// subscribers one block range at a time. The caller's transaction must be REPEATABLE
+// suppressMatchedShards matches the temp table _optizmo_hashes against mailable
+// (active/confirmed) subscribers one block range at a time — the in-transaction
+// variant used by the result-import path (matchAndSuppressSubscribers). The caller's transaction must be REPEATABLE
 // READ: one snapshot keeps a row from moving between ranges mid-run. The whole offer
 // still commits or rolls back as one unit. It returns the newly suppressed count and
 // every match, including people already suppressed.
@@ -1126,21 +1382,7 @@ func suppressMatchedShards(ctx context.Context, tx *sql.Tx, offerID string) (int
 	for shard := int64(0); shard < suppressShardCount; shard++ {
 		lo := fmt.Sprintf("(%d,0)", shard*step)
 		hi := fmt.Sprintf("(%d,0)", (shard+1)*step)
-		rows, err := tx.QueryContext(ctx, `
-			WITH m AS (
-				SELECT s.id, LOWER(TRIM(s.email)) AS email, MD5(LOWER(TRIM(s.email))) AS hash
-				FROM mailing_subscribers s
-				INNER JOIN _optizmo_hashes h ON h.hash = MD5(LOWER(TRIM(s.email)))
-				WHERE s.ctid >= $3::tid AND s.ctid < $4::tid
-				  AND s.organization_id = $1::uuid AND s.status = 'confirmed'
-			), ins AS (
-				INSERT INTO mailing_offer_suppressions
-					(organization_id, offer_id, subscriber_id, email_hash, reason, source, suppressed_at)
-				SELECT $1::uuid, $2::uuid, m.id, m.hash, 'optizmo', 'optizmo_scrub', NOW() FROM m
-				ON CONFLICT (offer_id, subscriber_id) DO NOTHING
-				RETURNING 1
-			)
-			SELECT m.id, m.email, m.hash, (SELECT COUNT(*) FROM ins) FROM m`,
+		rows, err := tx.QueryContext(ctx, optizmoShardSQL,
 			defaultOrgID, offerID, lo, hi)
 		if err != nil {
 			return suppressed, nil, fmt.Errorf("bulk suppress shard %d: %w", shard, err)

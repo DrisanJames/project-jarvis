@@ -11,8 +11,14 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+// currentOfferSuppMgr is the task's manager, published for
+// /health.offer_suppression (OfferSuppressionStatus) — the only runtime read of
+// which offers have a Bloom loaded.
+var currentOfferSuppMgr atomic.Pointer[OfferSuppressionManager]
 
 // OfferSuppressionManager manages per-offer Bloom filters for O(1)
 // suppression checks at send time. Only active offers with
@@ -25,11 +31,13 @@ type OfferSuppressionManager struct {
 }
 
 func NewOfferSuppressionManager(db *sql.DB, s3Client *SuppressionS3Client) *OfferSuppressionManager {
-	return &OfferSuppressionManager{
+	m := &OfferSuppressionManager{
 		filters: make(map[string]*BloomFilter),
 		db:      db,
 		s3:      s3Client,
 	}
+	currentOfferSuppMgr.Store(m)
+	return m
 }
 
 // LoadActiveOffers loads Bloom filters for all active offers that have
@@ -272,12 +280,24 @@ func (m *OfferSuppressionManager) IsSuppressedMD5(offerID, md5Hash string) (bool
 }
 
 // HasBloom reports whether a Bloom filter is currently loaded for the offer.
-// Callers without a Bloom should fall back to DB-backed suppression checks.
+// Since 2026-11-26 a Bloom never replaces the DB set: planner and send worker
+// apply DB row OR Bloom hit (OFFER_SUPPRESSION_LEGACY_BLOOM=1 = the old shortcut).
 func (m *OfferSuppressionManager) HasBloom(offerID string) bool {
 	m.mu.RLock()
 	_, ok := m.filters[offerID]
 	m.mu.RUnlock()
 	return ok
+}
+
+// BloomElements is the element count of the offer's loaded Bloom (0 = none).
+func (m *OfferSuppressionManager) BloomElements(offerID string) uint64 {
+	m.mu.RLock()
+	bf, ok := m.filters[offerID]
+	m.mu.RUnlock()
+	if !ok {
+		return 0
+	}
+	return bf.Size()
 }
 
 // AddHashesToBloom adds MD5 hashes to an offer's in-memory Bloom filter so

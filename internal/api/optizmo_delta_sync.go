@@ -120,25 +120,33 @@ func (w *OptizmoDeltaSyncWorker) checkAndRun(lifecycleCtx context.Context) {
 		return
 	}
 
-	checkCtx, cancel := context.WithTimeout(lifecycleCtx, 30*time.Second)
-	defer cancel()
-
-	// Check if any eligible offer was synced in the last 20 hours
-	var lastSyncAt sql.NullTime
-	w.db.QueryRowContext(checkCtx,
-		`SELECT MAX(last_suppression_sync_at) FROM mailing_offers
-		 WHERE suppression_sync_enabled = TRUE AND status = 'active'`,
-	).Scan(&lastSyncAt)
-
-	if lastSyncAt.Valid && time.Since(lastSyncAt.Time) < 20*time.Hour {
-		return
-	}
-
-	log.Printf("[DeltaSync] Scheduler triggering nightly sync cycle")
+	// Due-ness is PER OFFER (2026-11-26): runSyncCycle selects only offers not
+	// synced in 20 h and not failed in the last 10 min, so an offer whose run
+	// was cut short (deadline, bounce) is picked up again on the next tick
+	// inside the window and resumes from its checkpoint. Before, one MAX()
+	// over all offers gated the cycle: once any offer synced, a failed one
+	// waited a whole day. The 60 s tick costs one indexed query when nothing
+	// is due.
 	if err := w.runSyncCycle(lifecycleCtx); err != nil {
 		log.Printf("[DeltaSync] Cycle error: %v", err)
 	}
 }
+
+// deltaSyncDueOffersSQL lists the offers the nightly sync should run now:
+// sync on, active, linked, not synced in 20 h, and not failed in the last
+// 10 minutes (retry spacing so a hard failure is retried a bounded number of
+// times per window — ≤24 in the 4 h window — instead of every 60 s tick).
+// idx_optizmo_scrub_jobs_offer serves the NOT EXISTS.
+const deltaSyncDueOffersSQL = `SELECT o.id, COALESCE(o.name,''), COALESCE(o.optizmo_link,'')
+		 FROM mailing_offers o
+		 WHERE o.suppression_sync_enabled = TRUE
+		   AND o.status = 'active'
+		   AND o.optizmo_link IS NOT NULL AND o.optizmo_link != ''
+		   AND (o.last_suppression_sync_at IS NULL OR o.last_suppression_sync_at < NOW() - interval '20 hours')
+		   AND NOT EXISTS (SELECT 1 FROM mailing_optizmo_scrub_jobs j
+		                    WHERE j.offer_id = o.id AND j.scrub_type = 'nightly_sync'
+		                      AND j.status = 'failed' AND j.completed_at > NOW() - interval '10 minutes')
+		 ORDER BY o.name`
 
 type syncOfferRow struct {
 	ID          string
@@ -151,13 +159,7 @@ func (w *OptizmoDeltaSyncWorker) runSyncCycle(parentCtx context.Context) error {
 	ctx, cancel := context.WithTimeout(parentCtx, 2*time.Hour)
 	defer cancel()
 
-	rows, err := w.db.QueryContext(ctx,
-		`SELECT id, COALESCE(name,''), COALESCE(optizmo_link,'')
-		 FROM mailing_offers
-		 WHERE suppression_sync_enabled = TRUE
-		   AND status = 'active'
-		   AND optizmo_link IS NOT NULL AND optizmo_link != ''
-		 ORDER BY name`)
+	rows, err := w.db.QueryContext(ctx, deltaSyncDueOffersSQL)
 	if err != nil {
 		return fmt.Errorf("query eligible offers: %w", err)
 	}
@@ -173,8 +175,19 @@ func (w *OptizmoDeltaSyncWorker) runSyncCycle(parentCtx context.Context) error {
 	}
 	rows.Close()
 
+	// An offer whose link carries no Mailer Access Key can never download.
+	// Record the error once (no job row): AARP's link 'manual' produced 50,995
+	// failed + 50 stranded 'processing' jobs this way before 2026-11-26.
+	due := offers[:0]
+	for _, o := range offers {
+		if extractScrubMAK(o.OptizmoLink) == "" {
+			w.setOfferSyncErrorOnce(ctx, o.ID, "optizmo_link has no Mailer Access Key (m-…/sm-…) — nightly sync skipped; set the offer's Optizmo link")
+			continue
+		}
+		due = append(due, o)
+	}
+	offers = due
 	if len(offers) == 0 {
-		log.Printf("[DeltaSync] No eligible offers for nightly sync")
 		return nil
 	}
 
@@ -192,7 +205,7 @@ func (w *OptizmoDeltaSyncWorker) runSyncCycle(parentCtx context.Context) error {
 			log.Printf("[DeltaSync] Skipping offer %s (%s) — sync already in progress", offer.ID, offer.Name)
 			continue
 		}
-		w.syncOffer(ctx, offer)
+		w.syncOffer(ctx, offer, false)
 		w.activeSyncs.Delete(offer.ID)
 
 		if i < len(offers)-1 {
@@ -211,11 +224,51 @@ func (w *OptizmoDeltaSyncWorker) runSyncCycle(parentCtx context.Context) error {
 // syncOffer downloads and processes the suppression list for a single offer.
 // Caller must manage the activeSyncs guard for manual triggers; the nightly
 // cycle also checks to skip already-active offers.
-func (w *OptizmoDeltaSyncWorker) syncOffer(ctx context.Context, offer syncOfferRow) {
+func (w *OptizmoDeltaSyncWorker) syncOffer(ctx context.Context, offer syncOfferRow, force bool) {
+	// One dedicated session holds the per-offer advisory lock for the whole
+	// run (download + match) and carries the session temp table. Both ECS
+	// tasks run this worker; the loser of the lock creates no job row.
+	conn, err := w.db.Conn(ctx)
+	if err != nil {
+		log.Printf("[DeltaSync] offer %s (%s): no DB connection: %v", offer.ID, offer.Name, err)
+		return
+	}
+	defer conn.Close()
+	locked, err := tryOfferMatchLock(ctx, conn, offer.ID)
+	if err != nil || !locked {
+		log.Printf("[DeltaSync] offer %s (%s): skipped — match lock held by another task (err=%v)", offer.ID, offer.Name, err)
+		return
+	}
+	defer unlockOfferMatch(conn, offer.ID)
+
+	// Re-check under the lock: the other task may have finished this offer
+	// after our cycle listed it.
+	if !force {
+		var recent bool
+		if err := conn.QueryRowContext(ctx,
+			`SELECT COALESCE(last_suppression_sync_at > NOW() - interval '20 hours', FALSE) FROM mailing_offers WHERE id = $1`,
+			offer.ID).Scan(&recent); err == nil && recent {
+			return
+		}
+	}
+	// Crash-window recovery: a 'processing' nightly job for this offer with
+	// the lock free is a run that died with its task (bounce, OOM). Close it
+	// so status reads are honest; its committed shards stay and the
+	// checkpoint resumes them.
+	if res, err := conn.ExecContext(ctx,
+		`UPDATE mailing_optizmo_scrub_jobs
+		    SET status = 'failed', completed_at = NOW(),
+		        error_message = 'abandoned: the run ended with its server task (restart/bounce); recovered by the next attempt'
+		  WHERE offer_id = $1 AND scrub_type = 'nightly_sync' AND status = 'processing'`, offer.ID); err == nil {
+		if n, _ := res.RowsAffected(); n > 0 {
+			log.Printf("[DeltaSync] offer %s (%s): closed %d stranded 'processing' job(s)", offer.ID, offer.Name, n)
+		}
+	}
+
 	jobID := uuid.New().String()
 	now := time.Now()
 
-	_, err := w.db.ExecContext(ctx,
+	_, err = w.db.ExecContext(ctx,
 		`INSERT INTO mailing_optizmo_scrub_jobs
 			(id, offer_id, audience_file_path, audience_count, status, requested_at, started_at, scrub_type)
 		 VALUES ($1, $2, '', 0, 'processing', $3, $3, 'nightly_sync')`,
@@ -267,6 +320,8 @@ func (w *OptizmoDeltaSyncWorker) syncOffer(ctx context.Context, offer syncOfferR
 		}
 	}
 
+	storeOfferSuppressionDomains(ctx, w.db, offer.ID, dlResult, logPrefix)
+
 	if dlResult.FileLineCount == 0 {
 		w.db.ExecContext(ctx,
 			`UPDATE mailing_optizmo_scrub_jobs
@@ -280,7 +335,7 @@ func (w *OptizmoDeltaSyncWorker) syncOffer(ctx context.Context, offer syncOfferR
 	w.db.ExecContext(ctx,
 		`UPDATE mailing_optizmo_scrub_jobs SET progress_pct = 50, progress_message = 'Matching subscribers…' WHERE id = $1`, jobID)
 
-	audienceCount, suppressedCount, _, matchErr := matchAndSuppressFromHashFile(ctx, w.db, offer.ID, dlResult.HashFilePath)
+	audienceCount, suppressedCount, _, matchErr := matchAndSuppressOnConn(ctx, conn, offer.ID, dlResult.HashFilePath, false)
 	if matchErr != nil {
 		errMsg := fmt.Sprintf("subscriber matching failed: %v", matchErr)
 		log.Printf("[DeltaSync] %s: %s", logPrefix, errMsg)
@@ -320,6 +375,14 @@ func (w *OptizmoDeltaSyncWorker) syncOffer(ctx context.Context, offer syncOfferR
 
 	log.Printf("[DeltaSync] %s: COMPLETED — %d file entries, %d audience, %d suppressed",
 		logPrefix, dlResult.FileLineCount, audienceCount, suppressedCount)
+}
+
+// setOfferSyncErrorOnce writes the error only when it changed — the scheduler
+// asks every 60 s inside the window.
+func (w *OptizmoDeltaSyncWorker) setOfferSyncErrorOnce(ctx context.Context, offerID, errMsg string) {
+	w.db.ExecContext(ctx,
+		`UPDATE mailing_offers SET last_suppression_sync_error = $1, updated_at = NOW()
+		  WHERE id = $2 AND last_suppression_sync_error IS DISTINCT FROM $1`, errMsg, offerID)
 }
 
 func (w *OptizmoDeltaSyncWorker) setOfferSyncError(ctx context.Context, offerID, errMsg string) {
@@ -449,7 +512,7 @@ func (w *OptizmoDeltaSyncWorker) HandleManualSync(wr http.ResponseWriter, r *htt
 			ID:          offerID,
 			Name:        name,
 			OptizmoLink: optizmoLink,
-		})
+		}, true)
 	}()
 
 	respondJSON(wr, http.StatusAccepted, map[string]interface{}{

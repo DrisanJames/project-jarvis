@@ -33,15 +33,15 @@ func TestPlanPMTAAudience_TruncatedOfferSuppressionsFailsClosed(t *testing.T) {
 	mock.MatchExpectationsInOrder(false)
 	input, normalized := plannerReadFixture()
 	input.OfferID = "offer-42"
-	mock.ExpectQuery(`SELECT subscriber_id::text FROM mailing_offer_suppressions WHERE offer_id = \$1`).
+	mock.ExpectQuery(`SELECT subscriber_id::text, COALESCE\(reason, ''\) <> 'converted' FROM mailing_offer_suppressions WHERE offer_id = \$1`).
 		WithArgs("offer-42").
-		WillReturnRows(sqlmock.NewRows([]string{"subscriber_id"}).
-			AddRow("11111111-0000-0000-0000-000000000001").
-			AddRow("11111111-0000-0000-0000-000000000002").
+		WillReturnRows(sqlmock.NewRows([]string{"subscriber_id", "advertiser"}).
+			AddRow("11111111-0000-0000-0000-000000000001", true).
+			AddRow("11111111-0000-0000-0000-000000000002", true).
 			RowError(1, errors.New("canceling statement due to statement timeout")))
 
 	_, err = planPMTAAudience(context.Background(), db, "00000000-0000-0000-0000-000000000001", input, normalized, NewSuppressionMatcher(), nil)
-	if err == nil || !strings.Contains(err.Error(), "offer suppression") {
+	if err == nil || !strings.Contains(err.Error(), "offer suppression") || !strings.Contains(err.Error(), "statement timeout") {
 		t.Fatalf("truncated offer-suppression read must fail the plan closed, got err=%v", err)
 	}
 }

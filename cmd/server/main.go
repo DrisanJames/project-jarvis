@@ -13144,6 +13144,11 @@ END $$`},
 	// table + an idempotent seed — O(1), fits the 5s slice (agent_mode_migrations.go).
 	migrations = append(migrations, agentModeMigrations...)
 
+	// Advertiser suppression (2026-11-26): domain list + match checkpoint tables
+	// and the offer_suppression_gate mode row. Tiny, O(1), after the lane-mode
+	// table the seed needs (offer_suppression_migrations.go).
+	migrations = append(migrations, offerSuppressionMigrations...)
+
 	// REQ-118 Drip Supply Chain schema (§1). Appended rather than inlined so
 	// the entries stay a package-level value a unit test can parse without a
 	// database; ordering is unchanged (they run last, exactly as if they had
