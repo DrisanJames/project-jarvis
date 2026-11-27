@@ -43,4 +43,12 @@ var agentModeMigrations = []struct {
 			('kumo_warm',             'shadow', 'Kumo warm / em.* (agents/scheduling/kumo_warm.py) — acts live today, row not read yet')
 		) AS s(l, m, d)
 		ON CONFLICT (org_id, lane) DO NOTHING`},
+	// Cross-brand 5-touch cap (operator 2026-11-26 "Yes cap"): the row POST /agents/touch-cap/apply requires 'live'
+	// (internal/api/agent_touch_cap.go) and agents.seslane.shadow --touch-cap-apply reads. Seeded shadow: a deploy
+	// turns nothing on; the operator's PUT does.
+	{"agent_lane_modes_seed_touch_cap_20261126", `INSERT INTO agent_lane_modes (org_id, lane, mode, description, updated_by, reason)
+		VALUES ('00000000-0000-0000-0000-000000000001'::uuid, 'touch_cap', 'shadow',
+		        'cross-brand touch cap, 1 NL + 4 offers per person per Denver day (agents/seslane/shadow.py) — READ by code',
+		        'seed', 'seeded 2026-11-26, shadow by default')
+		ON CONFLICT (org_id, lane) DO NOTHING`},
 }

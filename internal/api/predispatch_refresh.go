@@ -655,6 +655,13 @@ func (s *PMTACampaignService) predispatchSwap(ctx context.Context, d predispatch
 		s.predispatchCancel(ctx, sibID)
 		return fmt.Errorf("original %s left 'scheduled' mid-swap — sibling cancelled", c.ID)
 	}
+	// Cross-brand touch cap (agent_touch_cap.go): a person the touch-cap agent took out of the original's plan stays out
+	// of the sibling — same cell, same name. No capped rows on the original = no rows touched. An error aborts the
+	// swap (the tx rolls back and the original, which carries the caps, mails).
+	if _, err := tx.ExecContext(ctx, predispatchCarryTouchCapSQL, c.ID, sibID); err != nil {
+		s.predispatchCancel(ctx, sibID)
+		return fmt.Errorf("touch-cap carry-over to sibling %s: %w — sibling cancelled", sibID, err)
+	}
 	stamp := map[string]interface{}{
 		"at":                d.now().UTC().Format(time.RFC3339),
 		"from_campaign_id":  c.ID,
@@ -684,6 +691,19 @@ func (s *PMTACampaignService) predispatchSwap(ctx context.Context, d predispatch
 		map[string]interface{}{"new_campaign_id": sibID, "recipients": recips, "stamp": stamp})
 	return nil
 }
+
+// predispatchCarryTouchCapSQL: $1 original campaign, $2 sibling. Copies touch-cap marks by subscriber.
+// The original's rows are found through its isp_plans so idx_campaign_plan_recipients_plan (isp_plan_id, status)
+// answers "no capped rows" from the index: a campaign_id + status filter heap-reads every row of the cell
+// (measured 2026-11-27 on a 62,544-row cell: 10,103 ms vs 96 ms) and this runs inside every pre-dispatch swap
+// transaction, shadow or live.
+const predispatchCarryTouchCapSQL = `
+	UPDATE mailing_campaign_plan_recipients sib
+	   SET status = CASE sib.status WHEN 'reserve' THEN '` + touchCapStatusRsv + `' ELSE '` + touchCapStatus + `' END
+	  FROM mailing_campaign_plan_recipients o
+	 WHERE o.isp_plan_id IN (SELECT ip.id FROM mailing_campaign_isp_plans ip WHERE ip.campaign_id = $1::uuid)
+	   AND o.campaign_id = $1::uuid AND o.status IN ('` + touchCapStatus + `','` + touchCapStatusRsv + `')
+	   AND sib.campaign_id = $2::uuid AND sib.subscriber_id = o.subscriber_id AND sib.status IN ('selected','reserve')`
 
 func predispatchSegmentStamps(c predispatchCell, segs map[string]predispatchSegment) []map[string]string {
 	out := make([]map[string]string, 0, len(c.Segments))
