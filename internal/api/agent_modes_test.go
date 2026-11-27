@@ -169,3 +169,31 @@ func TestAgentModes_GetNeedsNoAdminKey(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// Review 2026-11-27: touch_cap → live is refused (409) and never touches the
+// database; touch_cap → shadow and other lanes → live still go through.
+func TestAgentModes_TouchCapLiveRefused(t *testing.T) {
+	r, mock := agentModeRouter(t)
+	rr := agentModeReq(r, http.MethodPut, "/agents/modes/touch_cap", `{"mode":"live","by":"op","reason":"x"}`)
+	if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "concurrent admission is not atomic") {
+		t.Fatalf("touch_cap live: want 409 with the reason, got %d %s", rr.Code, rr.Body)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("a refused flip must not touch the database: %v", err)
+	}
+	// Negative control: shadow is accepted and written.
+	r, mock = agentModeRouter(t)
+	mock.ExpectBegin()
+	mock.ExpectQuery(`FOR UPDATE`).WillReturnRows(sqlmock.NewRows([]string{"mode"}).AddRow("shadow"))
+	mock.ExpectExec(`UPDATE agent_lane_modes SET mode = \$3`).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`INSERT INTO data_pipeline_agent_log`).WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectQuery(`FROM agent_lane_modes WHERE org_id = \$1 AND lane = \$2`).
+		WillReturnRows(sqlmock.NewRows(agentModeCols).AddRow("touch_cap", "shadow", "", "op", "x", "z"))
+	mock.ExpectCommit()
+	if rr := agentModeReq(r, http.MethodPut, "/agents/modes/touch_cap", `{"mode":"shadow","by":"op","reason":"x"}`); rr.Code != http.StatusOK {
+		t.Fatalf("touch_cap shadow: want 200, got %d %s", rr.Code, rr.Body)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}

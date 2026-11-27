@@ -57,6 +57,15 @@ type agentLaneMode struct {
 	UpdatedAt   string `json:"updated_at"`
 }
 
+// agentModeLiveRefused: lanes this build refuses to set live (409, the reason
+// below). touch_cap (2026-11-27 review): two brands' cells refreshed at the same
+// time each admit the same person — the cap is applied by a periodic tick, not
+// at enqueue, so "live" could not keep its promise. It stays shadow until an
+// atomic per-person admission check exists in EnqueuePMTAWave.
+var agentModeLiveRefused = map[string]string{
+	"touch_cap": "touch_cap cannot be set live in this build: concurrent admission is not atomic (two cells refreshed at the same time can both admit one person; the cap is applied by a periodic tick, not at enqueue). Shadow only.",
+}
+
 type agentModeSetRequest struct {
 	Mode   string `json:"mode"`
 	By     string `json:"by"`
@@ -191,6 +200,10 @@ func (s *AgentModeService) handleSet(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.By == "" || req.Reason == "" || len(req.By) > 64 || len(req.Reason) > agentModeMaxText {
 		respondError(w, http.StatusBadRequest, fmt.Sprintf("by (<=64) and reason (<=%d) are required", agentModeMaxText))
+		return
+	}
+	if why, refused := agentModeLiveRefused[lane]; refused && req.Mode == "live" {
+		respondError(w, http.StatusConflict, why)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)

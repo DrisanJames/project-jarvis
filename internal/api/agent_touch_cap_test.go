@@ -22,6 +22,7 @@ func tcApplyBody() string {
 }
 
 func TestTouchCapApply_LiveCapsSelectedAndReserveOnly(t *testing.T) {
+	allowTouchCapLiveForTest(t)
 	r, mock := agentModeRouter(t)
 	mock.ExpectBegin()
 	mock.ExpectQuery(`SELECT mode FROM agent_lane_modes WHERE org_id = \$1 AND lane = \$2`).
@@ -41,6 +42,7 @@ func TestTouchCapApply_LiveCapsSelectedAndReserveOnly(t *testing.T) {
 
 // Negative control: the database flag is the switch — a shadow lane (or a missing row) applies NOTHING.
 func TestTouchCapApply_ShadowRefusesAndWritesNothing(t *testing.T) {
+	allowTouchCapLiveForTest(t) // exercise the lane-row check behind this build's refusal
 	for name, rows := range map[string]*sqlmock.Rows{
 		"shadow": sqlmock.NewRows([]string{"mode"}).AddRow("shadow"),
 		"no row": sqlmock.NewRows([]string{"mode"}),
@@ -143,5 +145,26 @@ func TestPredispatchSwapCarriesTouchCap(t *testing.T) {
 			t.Fatalf("fail=%v: %v", fail, err)
 		}
 		db.Close()
+	}
+}
+
+// allowTouchCapLiveForTest lifts this build's refusal for one test, so the
+// apply logic stays covered for the build that adds atomic admission.
+func allowTouchCapLiveForTest(t *testing.T) {
+	why := agentModeLiveRefused[touchCapLane]
+	delete(agentModeLiveRefused, touchCapLane)
+	t.Cleanup(func() { agentModeLiveRefused[touchCapLane] = why })
+}
+
+// This build: apply refuses even when the lane row reads live (hand-set by SQL).
+func TestTouchCapApply_RefusedInThisBuildEvenIfRowLive(t *testing.T) {
+	r, mock := agentModeRouter(t)
+	rr := agentModeReq(r, http.MethodPost, "/agents/touch-cap/apply",
+		`{"campaign_id":"aaaaaaaa-0000-0000-0000-000000000001","subscriber_ids":["bbbbbbbb-0000-0000-0000-000000000001"],"by":"op","reason":"x"}`)
+	if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "not atomic") {
+		t.Fatalf("want 409 not atomic, got %d %s", rr.Code, rr.Body)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
 	}
 }
