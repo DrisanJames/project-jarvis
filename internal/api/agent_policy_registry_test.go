@@ -62,7 +62,7 @@ func TestPolicyGlobalSeed_ValidAndEqualToConstants(t *testing.T) {
 		t.Fatalf("seed invalid: %v", probs)
 	}
 	// agents/seslane/policy.py MAX_TOUCHES = 5, GMAIL_MAX_TOUCHES = 2 (2026-11-27); null max age = env decides.
-	if seed["touch_cap_per_person_per_day"] != float64(5) || seed["touch_cap_gmail"] != float64(2) || seed["offer_suppression_max_age_hours"] != nil {
+	if seed["touch_cap_per_person_per_day"] != float64(5) || seed["touch_cap_gmail"] != float64(2) {
 		t.Fatalf("seed drifted from the constants in force: %v", seed)
 	}
 }

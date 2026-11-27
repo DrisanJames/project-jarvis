@@ -85,7 +85,7 @@ const ChunkLoader: React.FC = () => (
   </div>
 );
 
-type TabId = 'account' | 'data-center' | 'dashboard' | 'audiences' | 'lists' | 'campaign-center' | 'suppressions' | 'global-suppression' | 'profiles' | 'send' | 'sending-plans' | 'domain-center' | 'domain-agents' | 'delivery-servers' | /* 'offers' — Offer Center nav retired 2026-08-17 (operator ruling); see Property Ledger lane panel + Creative Studio */ 'analytics' | 'segments' | 'automations' | 'ab-tests' | 'import' | 'mission-control' | 'jarvis' | 'pmta-wizard' | 'schedule' | 'consciousness' | 'content-library' | 'marketing-agent' | 'ai-agents' | 'outbox' | 'audience-health' | 'audience-cadence' | 'event-lake' | 'data-partners' | 'data-ingest' | 'creative-studio' | 'content-desk' | 'cpm-planner' | 'smart-links' | 'operations' | 'segmentation-command' | 'fresh-broadcast' | 'eo-cleaning' | 'click-funnels' | 'drip-journey' | 'day-cards' | 'supply' | 'brain' | 'inbox-score' | 'agents';
+type TabId = 'account' | 'data-center' | 'dashboard' | 'audiences' | 'lists' | 'campaign-center' | 'suppressions' | 'global-suppression' | 'profiles' | 'send' | 'sending-plans' | 'domain-center' | 'domain-agents' | 'delivery-servers' | /* 'offers' — Offer Center nav retired 2026-08-17 (operator ruling); see Property Ledger lane panel + Creative Studio */ 'analytics' | 'segments' | 'automations' | 'ab-tests' | 'import' | 'mission-control' | 'jarvis' | 'pmta-wizard' | 'schedule' | 'consciousness' | 'content-library' | 'marketing-agent' | 'ai-agents' | 'outbox' | 'audience-health' | 'audience-cadence' | 'event-lake' | 'data-partners' | 'data-ingest' | 'creative-studio' | 'content-desk' | 'cpm-planner' | 'smart-links' | 'operations' | 'segmentation-command' | 'fresh-broadcast' | 'eo-cleaning' | 'click-funnels' | 'drip-journey' | 'day-cards' | 'supply' | 'brain' | 'inbox-score' | 'agents' | 'decisions';
 
 interface Tab {
   id: TabId;
@@ -128,7 +128,7 @@ const tabs: Tab[] = [
   { id: 'data-center', label: 'Data Center', icon: faDatabase, childIds: ['data-partners', 'data-ingest', 'eo-cleaning'], description: 'Every record coming in or going out: feeds, partners, the reservoir, uploads, exports and imports.' },
   { id: 'outbox', label: 'Delivery', icon: faPaperPlane, description: 'Track emails in progress, queued and any that failed to send.' },
   { id: 'operations', label: 'Operations', icon: faGears, description: 'Platform ownership console — job and worker health, segment-family freshness vs SLA, nightly send-day invariants and engager cohort growth.' },
-  { id: 'brain', label: 'Brain', icon: faBook, description: 'What the agents decided for each sending environment, why, and what happened, with the platform\'s operational memory.', childIds: ['brain', 'agents'] },
+  { id: 'brain', label: 'Brain', icon: faBook, description: 'What the agents decided for each sending environment, why, and what happened, with the platform\'s operational memory.', childIds: ['brain', 'agents', 'decisions'] },
 ];
 
 interface VersionInfo {
@@ -298,6 +298,8 @@ export const MailingPortal: React.FC = () => {
         return <Suspense fallback={<ChunkLoader />}><Agents key="brain" initial="brain" /></Suspense>;
       case 'agents':
         return <Suspense fallback={<ChunkLoader />}><Agents key="agents" /></Suspense>;
+      case 'decisions':
+        return <Suspense fallback={<ChunkLoader />}><Agents key="decisions" initial="decisions" /></Suspense>;
       default:
         return <EnhancedDashboard />;
     }
