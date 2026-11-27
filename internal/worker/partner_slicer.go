@@ -594,10 +594,14 @@ func (ps *PartnerSlicer) bulkInsertSurvivors(ctx context.Context, b *partnerBatc
 		}
 	}
 
+	upsert := pcqRepushUpsertClause
+	if landing == "pending_eo" {
+		upsert = pcqRepushUpsertClausePendingEO
+	}
 	q := fmt.Sprintf(`
 		INSERT INTO partner_clean_queue
 		    %s
-		VALUES %s`+pcqRepushUpsertClause, colList, strings.Join(placeholders, ","))
+		VALUES %s`+upsert, colList, strings.Join(placeholders, ","))
 	if _, err := ps.db.ExecContext(ctx, q, args...); err != nil {
 		return nil, err
 	}
@@ -619,6 +623,35 @@ const pcqRepushUpsertClause = `
 		        WHEN partner_clean_queue.status = 'mailed'
 		         AND partner_clean_queue.eo_result IN ('Verified','Complainer')
 		        THEN 'ready'
+		        ELSE partner_clean_queue.status
+		    END
+	`
+
+// pcqRepushUpsertClausePendingEO is the re-push clause for a batch whose door
+// DECLARED landing_status=pending_eo (the SFTP Plus puller's __eo half: every
+// non-parked provider, on arrival). Identical to pcqRepushUpsertClause plus ONE
+// leg: a row still 'held' with no EO result goes to 'pending_eo', so the new
+// declaration governs a re-pushed address instead of an old hold (operator
+// 2026-11-17 "SFTP Plus mails on arrival, only Gmail parked"; brain #39343:
+// 4,714 non-Gmail rows held under the superseded 10-29 quota rule stayed held
+// through every re-push). Gmail never leaves 'held' here — parking is declared
+// by the puller per row (attribits_sftp_pull.py PARK_DEFAULT = {gmail}, the
+// __held half), and this guard keeps a Gmail address parked even if it ever
+// arrives in a pending_eo batch. Undeclared batches (partner API door) keep the
+// original clause byte for byte.
+const pcqRepushUpsertClausePendingEO = `
+		ON CONFLICT (vertical, email_md5) DO UPDATE
+		SET last_pushed_at = now(),
+		    push_count     = partner_clean_queue.push_count + 1,
+		    status         = CASE
+		        WHEN partner_clean_queue.status = 'mailed'
+		         AND partner_clean_queue.eo_result IN ('Verified','Complainer')
+		        THEN 'ready'
+		        WHEN partner_clean_queue.status = 'held'
+		         AND partner_clean_queue.eo_result IS NULL
+		         AND COALESCE(partner_clean_queue.isp_family, '') <> 'gmail'
+		         AND lower(split_part(partner_clean_queue.email, '@', 2)) NOT IN ('gmail.com','googlemail.com')
+		        THEN 'pending_eo'
 		        ELSE partner_clean_queue.status
 		    END
 	`

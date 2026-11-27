@@ -315,3 +315,96 @@ func TestPartnerBatch_IngestSupplyClass(t *testing.T) {
 		}
 	}
 }
+
+// -----------------------------------------------------------------------------
+// Re-push of a HELD address in a batch declared pending_eo (brain #39343,
+// operator 2026-11-17 "SFTP Plus mails on arrival, only Gmail parked")
+// -----------------------------------------------------------------------------
+
+// The pending_eo clause is the original clause plus exactly one leg:
+// held + no EO result -> pending_eo, never for a Gmail address.
+func TestPcqRepushUpsertClausePendingEO_Semantics(t *testing.T) {
+	c := pcqRepushUpsertClausePendingEO
+	for _, want := range []string{
+		"ON CONFLICT (vertical, email_md5) DO UPDATE",
+		"last_pushed_at = now()",
+		"push_count     = partner_clean_queue.push_count + 1",
+		"WHEN partner_clean_queue.status = 'mailed'",
+		"eo_result IN ('Verified','Complainer')",
+		"WHEN partner_clean_queue.status = 'held'",
+		"AND partner_clean_queue.eo_result IS NULL",
+		"THEN 'pending_eo'",
+		"ELSE partner_clean_queue.status",
+	} {
+		if !strings.Contains(c, want) {
+			t.Fatalf("pending_eo clause missing %q", want)
+		}
+	}
+	// Gmail stays parked: both the stored family and the address domain guard.
+	for _, want := range []string{
+		"COALESCE(partner_clean_queue.isp_family, '') <> 'gmail'",
+		"NOT IN ('gmail.com','googlemail.com')",
+	} {
+		if !strings.Contains(c, want) {
+			t.Fatalf("Gmail parking guard missing %q", want)
+		}
+	}
+	// The un-park leg is the ONLY new leg: no other status may be moved.
+	caseBody := c[strings.Index(c, "CASE"):]
+	legs := caseBody[:strings.Index(caseBody, "ELSE")]
+	for _, banned := range []string{"dead_letter", "suppressed", "eo_in_flight", "claimed"} {
+		if strings.Contains(legs, banned) {
+			t.Fatalf("pending_eo clause must never mention %q", banned)
+		}
+	}
+	if strings.Count(legs, "WHEN ") != 2 {
+		t.Fatalf("want exactly 2 WHEN legs (revive mailed, un-park held), got:\n%s", legs)
+	}
+}
+
+// Clause selection: ONLY a batch declared pending_eo gets the un-park leg.
+// Negative controls: a declared `held` batch (the puller's Gmail half) and an
+// undeclared batch (partner API door) keep the original clause byte for byte,
+// so a re-push there can never move a held row.
+func TestBulkInsertSurvivors_RepushClauseByDeclaration(t *testing.T) {
+	cases := []struct {
+		declared   string
+		wantUnpark bool
+	}{
+		{"pending_eo", true},
+		{"held", false},
+		{"ready", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		t.Run("declared="+tc.declared, func(t *testing.T) {
+			var got string
+			capture := sqlmock.QueryMatcherFunc(func(_, actual string) error {
+				got = actual
+				return nil
+			})
+			db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(capture))
+			if err != nil {
+				t.Fatalf("sqlmock: %v", err)
+			}
+			defer db.Close()
+			ps := NewPartnerSlicer(db, nil, "test-bucket", nil, PartnerSlicerConfig{})
+			b := slicerTestBatch(tc.declared)
+			mock.ExpectExec(`INSERT INTO partner_clean_queue`).WillReturnResult(sqlmock.NewResult(0, 1))
+			if _, err := ps.bulkInsertSurvivors(context.Background(), b,
+				[]partnerRawRecord{{Email: "a@example.com", MD5: "md5a", ISPFamily: "other"}}); err != nil {
+				t.Fatalf("bulkInsertSurvivors: %v", err)
+			}
+			hasUnpark := strings.Contains(got, "THEN 'pending_eo'")
+			if hasUnpark != tc.wantUnpark {
+				t.Fatalf("declared=%q: un-park leg present=%v, want %v\n%s", tc.declared, hasUnpark, tc.wantUnpark, got)
+			}
+			if !tc.wantUnpark && !strings.HasSuffix(got, pcqRepushUpsertClause) {
+				t.Fatalf("declared=%q must carry the original clause byte for byte", tc.declared)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
