@@ -9,8 +9,12 @@ import (
 // The lane-mode slice: one statement per entry, a CHECK that refuses anything but shadow|live, every seed shadow,
 // a re-boot never resets a flip (ON CONFLICT DO NOTHING), and the slice is wired into runStartupMigrations.
 func TestAgentModeMigrations_ShapeSeedAndWiring(t *testing.T) {
-	if len(agentModeMigrations) != 3 {
-		t.Fatalf("want create + seed + touch_cap seed, got %d", len(agentModeMigrations))
+	if len(agentModeMigrations) != 4 {
+		t.Fatalf("want create + seed + touch_cap seed + seslane_subject_ab seed, got %d", len(agentModeMigrations))
+	}
+	if ab := agentModeMigrations[3].sql; !strings.Contains(ab, "'seslane_subject_ab', 'shadow'") ||
+		!strings.Contains(ab, "ON CONFLICT (org_id, lane) DO NOTHING") || strings.Contains(ab, "'live'") {
+		t.Error("seslane_subject_ab must be seeded shadow, never overwriting a flip")
 	}
 	create, seed := agentModeMigrations[0].sql, agentModeMigrations[1].sql
 	if tc := agentModeMigrations[2].sql; !strings.Contains(tc, "'touch_cap', 'shadow'") ||

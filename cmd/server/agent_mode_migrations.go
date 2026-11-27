@@ -51,4 +51,12 @@ var agentModeMigrations = []struct {
 		        'cross-brand touch cap, 1 NL + 4 offers per person per Denver day (agents/seslane/shadow.py) — READ by code',
 		        'seed', 'seeded 2026-11-26, shadow by default')
 		ON CONFLICT (org_id, lane) DO NOTHING`},
+	// SES subject A/B (operator 2026-11-26 subject A/B ruling): agents/stats/subject_ab.py + agents/seslane/stage.py read
+	// lane seslane_subject_ab through agents.jobs.lane_pause; a missing row already reads as shadow, the seed makes the
+	// switch visible and flippable from GET/PUT /api/mailing/agents/modes. Seeded shadow — the deploy turns nothing on.
+	{"agent_lane_modes_seed_seslane_subject_ab_20261127", `INSERT INTO agent_lane_modes (org_id, lane, mode, description, updated_by, reason)
+		VALUES ('00000000-0000-0000-0000-000000000001'::uuid, 'seslane_subject_ab', 'shadow',
+		        'SES subject A/B split + hourly tilt (agents/stats/subject_ab.py, agents/seslane/stage.py): shadow = variant A only — READ by code',
+		        'seed', 'seeded 2026-11-27, shadow by default')
+		ON CONFLICT (org_id, lane) DO NOTHING`},
 }
