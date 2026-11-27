@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/md5"
+	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
 	"encoding/hex"
@@ -242,13 +243,16 @@ func (h *OptizmoHandlers) runInlineScrub(jobID, offerID, offerName, optizmoLink 
 		h.db.ExecContext(ctx,
 			`UPDATE mailing_offers SET optizmo_status = 'scrubbed', optizmo_last_scrubbed_at = NOW(), updated_at = NOW()
 			 WHERE id = $1`, offerID)
+		if err := recordEmptySnapshotComplete(ctx, h.db, offerID, dlResult.snapshot()); err != nil {
+			log.Printf("[Optizmo] job %s: empty list completion not recorded (coverage stays partial): %v", jobID, err)
+		}
 		log.Printf("[Optizmo] job %s: Optizmo list was empty — offer marked scrubbed (no suppressions needed)", jobID)
 		return
 	}
 
 	h.updateProgress(jobID, 50, "Matching subscribers against suppression hashes…")
 
-	audienceCount, suppressedCount, matches, matchErr := matchAndSuppressFromHashFile(ctx, h.db, offerID, dlResult.HashFilePath)
+	audienceCount, suppressedCount, matches, matchErr := matchAndSuppressFromHashFile(ctx, h.db, offerID, dlResult.HashFilePath, dlResult.snapshot())
 	if matchErr != nil {
 		fail(fmt.Sprintf("subscriber matching failed: %v", matchErr))
 		return
@@ -659,18 +663,24 @@ func (h *OptizmoHandlers) HandleGetScrubStatus(w http.ResponseWriter, r *http.Re
 // Optizmo suppression file. Hashes are written to a temp file on disk
 // (one MD5 per line) to avoid loading 10M+ entries into Go memory.
 type optizmoDownloadResult struct {
-	HashFilePath string // temp file with one MD5 hash per line
-	FileLineCount int // hash lines written (MD5 + hashed emails)
+	HashFilePath  string // temp file with one MD5 hash per line
+	FileLineCount int    // hash lines written (MD5 + hashed emails)
 	ValidMD5Count int
 	NonMD5Count   int // plaintext emails, hashed
 	// Every zip entry is read (2026-11-26): before, only one file was parsed
 	// and a second list or the domain file was dropped. Lines are classified
 	// by CONTENT: 32-hex = MD5, contains '@' = email, otherwise a bare domain
 	// goes to Domains (the advertiser's do-not-mail domain list).
-	FilesRead   []string
-	Domains     []string
-	DomainLines int
-	Unparsed    int
+	FilesRead []string
+	// FilesExpected = regular entries in the archive; SnapshotID = sha256 of
+	// the downloaded zip bytes. Both go on the match checkpoint (review
+	// 2026-11-27 item 4): coverage reads complete only after every file and
+	// every shard of ONE snapshot was processed.
+	FilesExpected int
+	SnapshotID    string
+	Domains       []string
+	DomainLines   int
+	Unparsed      int
 }
 
 // optizmoMaxDomains bounds the in-memory domain list (Ignite lists carried 243
@@ -721,16 +731,23 @@ func isLikelyDomain(d string) bool {
 func parseOptizmoZip(files []*zip.File, hashWriter *bufio.Writer, result *optizmoDownloadResult, logPrefix string) error {
 	seenDomain := map[string]bool{}
 	var rawSamples []string
+	skip := func(f *zip.File) bool {
+		return f.FileInfo().IsDir() || strings.HasPrefix(f.Name, "__MACOSX/") || strings.HasPrefix(baseName(f.Name), "._")
+	}
+	for _, f := range files {
+		if !skip(f) {
+			result.FilesExpected++
+		}
+	}
 	for _, f := range files {
 		name := f.Name
-		if f.FileInfo().IsDir() || strings.HasPrefix(name, "__MACOSX/") || strings.HasPrefix(baseName(name), "._") {
+		if skip(f) {
 			continue
 		}
 		rc, err := f.Open()
 		if err != nil {
 			return fmt.Errorf("open zip entry %s: %w", name, err)
 		}
-		result.FilesRead = append(result.FilesRead, name)
 		scanner := bufio.NewScanner(rc)
 		scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
 		for scanner.Scan() {
@@ -768,6 +785,8 @@ func parseOptizmoZip(files []*zip.File, hashWriter *bufio.Writer, result *optizm
 		if scanErr != nil {
 			return fmt.Errorf("read zip entry %s: %w", name, scanErr)
 		}
+		// Counted only once the entry was read to EOF without error.
+		result.FilesRead = append(result.FilesRead, name)
 	}
 	log.Printf("[Optizmo] %s: RAW first entries: %s", logPrefix, strings.Join(rawSamples, " | "))
 	return nil
@@ -911,6 +930,10 @@ func downloadOptizmoHashesPkg(ctx context.Context, token, logPrefix, optizmoLink
 		return nil, fmt.Errorf("download failed after %d attempts", maxAttempts)
 	}
 
+	snapshotID, err := fileSHA256(tmpPath)
+	if err != nil {
+		return nil, fmt.Errorf("snapshot id: %w", err)
+	}
 	zipReader, err := zip.OpenReader(tmpPath)
 	if err != nil {
 		return nil, fmt.Errorf("open zip: %w", err)
@@ -928,7 +951,7 @@ func downloadOptizmoHashesPkg(ctx context.Context, token, logPrefix, optizmoLink
 		return nil, fmt.Errorf("create hash temp file: %w", err)
 	}
 	hashWriter := bufio.NewWriterSize(hashFile, 256*1024)
-	result := &optizmoDownloadResult{HashFilePath: hashFile.Name()}
+	result := &optizmoDownloadResult{HashFilePath: hashFile.Name(), SnapshotID: snapshotID}
 
 	if err := parseOptizmoZip(zipReader.File, hashWriter, result, logPrefix); err != nil {
 		hashFile.Close()
@@ -947,6 +970,53 @@ func downloadOptizmoHashesPkg(ctx context.Context, token, logPrefix, optizmoLink
 		result.DomainLines, len(result.Domains), result.Unparsed, result.HashFilePath)
 
 	return result, nil
+}
+
+// fileSHA256 returns "sha256:<hex>" of a file's bytes.
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// optizmoSnapshot identifies one advertiser file for the match checkpoint.
+type optizmoSnapshot struct {
+	ID            string
+	FilesExpected int
+	FilesRead     int
+}
+
+func (r *optizmoDownloadResult) snapshot() optizmoSnapshot {
+	return optizmoSnapshot{ID: r.SnapshotID, FilesExpected: r.FilesExpected, FilesRead: len(r.FilesRead)}
+}
+
+// errMatchNotReconciled: the shard loop ended but the checkpoint could not
+// prove every file and every shard of this snapshot was processed — coverage
+// stays partial and the job is failed (visible), never "complete".
+var errMatchNotReconciled = errors.New("advertiser file match did not reconcile (files read != expected, shards incomplete, snapshot changed, or checkpoint unavailable) — coverage stays partial")
+
+// recordEmptySnapshotComplete records a reconciled completion for an advertiser
+// file that carried no hash lines (nothing to match; every file was read).
+func recordEmptySnapshotComplete(ctx context.Context, db *sql.DB, offerID string, snap optizmoSnapshot) error {
+	if snap.ID == "" || snap.FilesExpected == 0 || snap.FilesRead != snap.FilesExpected {
+		return errMatchNotReconciled
+	}
+	_, err := db.ExecContext(ctx, `
+		INSERT INTO mailing_optizmo_match_progress (offer_id, shard_step, next_shard, shards_total, snapshot_id,
+			files_expected, files_read, state, started_at, updated_at, completed_at, completed_snapshot_id)
+		VALUES ($1::uuid, 1, 0, 0, $2, $3, $4, 'complete', NOW(), NOW(), NOW(), $2)
+		ON CONFLICT (offer_id) DO UPDATE SET shard_step = 1, next_shard = 0, shards_total = 0,
+			snapshot_id = EXCLUDED.snapshot_id, files_expected = EXCLUDED.files_expected, files_read = EXCLUDED.files_read,
+			state = 'complete', updated_at = NOW(), completed_at = NOW(), completed_snapshot_id = EXCLUDED.snapshot_id`,
+		offerID, snap.ID, snap.FilesExpected, snap.FilesRead)
+	return err
 }
 
 // downloadOptizmoHashes delegates to the package-level function.
@@ -1118,7 +1188,7 @@ func unlockOfferMatch(conn *sql.Conn, offerID string) {
 // for callers that do not already hold the offer's match lock (the inline scrub
 // handler). It takes a dedicated connection + the lock, then runs
 // matchAndSuppressOnConn. errOfferMatchBusy when another run holds it.
-func matchAndSuppressFromHashFile(ctx context.Context, db *sql.DB, offerID, hashFilePath string) (int, int, []optizmoMatch, error) {
+func matchAndSuppressFromHashFile(ctx context.Context, db *sql.DB, offerID, hashFilePath string, snap optizmoSnapshot) (int, int, []optizmoMatch, error) {
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return 0, 0, nil, fmt.Errorf("dedicated connection: %w", err)
@@ -1132,7 +1202,7 @@ func matchAndSuppressFromHashFile(ctx context.Context, db *sql.DB, offerID, hash
 		return 0, 0, nil, errOfferMatchBusy
 	}
 	defer unlockOfferMatch(conn, offerID)
-	return matchAndSuppressOnConn(ctx, conn, offerID, hashFilePath, true)
+	return matchAndSuppressOnConn(ctx, conn, offerID, hashFilePath, snap, true)
 }
 
 // matchAndSuppressOnConn streams the hash file into a SESSION temp table on the
@@ -1146,7 +1216,7 @@ func matchAndSuppressFromHashFile(ctx context.Context, db *sql.DB, offerID, hash
 // cancelled it at shard 157-174 every night (11-21..11-26, "canceling statement
 // due to user request") and the rollback threw every shard away — Ethos has had
 // no new matched row since 2026-11-07.
-func matchAndSuppressOnConn(ctx context.Context, conn *sql.Conn, offerID, hashFilePath string, collect bool) (int, int, []optizmoMatch, error) {
+func matchAndSuppressOnConn(ctx context.Context, conn *sql.Conn, offerID, hashFilePath string, snap optizmoSnapshot, collect bool) (int, int, []optizmoMatch, error) {
 	f, err := os.Open(hashFilePath)
 	if err != nil {
 		return 0, 0, nil, fmt.Errorf("open hash file: %w", err)
@@ -1232,7 +1302,7 @@ func matchAndSuppressOnConn(ctx context.Context, conn *sql.Conn, offerID, hashFi
 		return 0, 0, nil, fmt.Errorf("count audience: %w", err)
 	}
 
-	suppressedCount, matches, err := suppressShardsResumable(ctx, conn, offerID, collect)
+	suppressedCount, matches, err := suppressShardsResumable(ctx, conn, offerID, snap, collect)
 	if err != nil {
 		return audienceCount, suppressedCount, nil, err
 	}
@@ -1268,15 +1338,24 @@ const optizmoCheckpointFreshness = "20 hours"
 
 // suppressShardsResumable runs the shard loop on a dedicated connection, each
 // shard in autocommit, recording next_shard in mailing_optizmo_match_progress
-// after every shard and deleting the row on completion. A bounce, a cancel or a
-// deadline leaves the committed shards in place; the next attempt within 20 h
-// resumes at next_shard with the SAME block step (stored), and covers blocks
-// added since (loop runs until shard*step passes the current table size).
-// Trade-off vs the old single snapshot: a row whose ctid moves into an
-// already-processed range mid-run is caught by the next nightly pass, not this
-// one. If the progress table is absent the run still commits per shard, it just
-// cannot resume.
-func suppressShardsResumable(ctx context.Context, conn *sql.Conn, offerID string, collect bool) (int, []optizmoMatch, error) {
+// after every shard. A bounce, a cancel or a deadline leaves the committed
+// shards in place; the next attempt within 20 h on the SAME snapshot (sha256 of
+// the advertiser zip) resumes at next_shard with the same block step (stored).
+// A different snapshot restarts at shard 0. Overlapping runs are refused before
+// this point by the per-offer advisory lock (errOfferMatchBusy).
+//
+// RECONCILIATION (review 2026-11-27 item 4): when the loop ends, ONE guarded
+// UPDATE flips the row to state 'complete' (completed_at, completed_snapshot_id)
+// only if it is still this snapshot, next_shard reached shards_total and
+// files_read = files_expected > 0. Anything else = errMatchNotReconciled, and
+// coverage for an Optizmo-synced offer stays partial. The row is kept (it
+// carries the last completion); the previous completion survives a later
+// partial run.
+//
+// Trade-offs: shards_total is fixed at the start, so subscribers that land in
+// blocks appended during the run are caught by the next pass; a row whose ctid
+// moves into an already-processed range mid-run likewise.
+func suppressShardsResumable(ctx context.Context, conn *sql.Conn, offerID string, snap optizmoSnapshot, collect bool) (int, []optizmoMatch, error) {
 	var pages int64
 	if err := conn.QueryRowContext(ctx,
 		`SELECT pg_relation_size('mailing_subscribers') / current_setting('block_size')::bigint`,
@@ -1287,31 +1366,39 @@ func suppressShardsResumable(ctx context.Context, conn *sql.Conn, offerID string
 	start := int64(0)
 	var storedStep, storedNext int64
 	var fresh bool
+	var storedSnap, storedState string
 	err := conn.QueryRowContext(ctx,
-		`SELECT shard_step, next_shard, updated_at > NOW() - interval '`+optizmoCheckpointFreshness+`'
-		   FROM mailing_optizmo_match_progress WHERE offer_id = $1::uuid`, offerID).Scan(&storedStep, &storedNext, &fresh)
+		`SELECT shard_step, next_shard, updated_at > NOW() - interval '`+optizmoCheckpointFreshness+`', snapshot_id, state
+		   FROM mailing_optizmo_match_progress WHERE offer_id = $1::uuid`, offerID).Scan(&storedStep, &storedNext, &fresh, &storedSnap, &storedState)
 	progressOK := err == nil || errors.Is(err, sql.ErrNoRows)
-	if err == nil && fresh && storedStep > 0 {
+	switch {
+	case err == nil && fresh && storedStep > 0 && storedState == "running" && storedSnap == snap.ID && snap.ID != "":
 		step, start = storedStep, storedNext
-		log.Printf("[Optizmo] offer %s: RESUMING match at shard %d (step %d blocks)", offerID, start, step)
-	} else if !progressOK {
-		log.Printf("[Optizmo] offer %s: no checkpoint table (%v) — per-shard commits, no resume", offerID, err)
+		log.Printf("[Optizmo] offer %s: RESUMING match of %s at shard %d (step %d blocks)", offerID, snap.ID, start, step)
+	case err == nil && storedState == "running" && storedSnap != snap.ID:
+		log.Printf("[Optizmo] offer %s: checkpoint is for snapshot %s, this file is %s — restarting at shard 0", offerID, storedSnap, snap.ID)
+	case !progressOK:
+		log.Printf("[Optizmo] offer %s: checkpoint unreadable (%v) — per-shard commits, no resume, cannot reconcile", offerID, err)
 	}
+	shardsTotal := pages/step + 1 // the loop below runs shard = 0 .. pages/step
 	if progressOK {
 		if _, err := conn.ExecContext(ctx, `
-			INSERT INTO mailing_optizmo_match_progress (offer_id, shard_step, next_shard, started_at, updated_at)
-			VALUES ($1::uuid, $2, $3, NOW(), NOW())
+			INSERT INTO mailing_optizmo_match_progress (offer_id, shard_step, next_shard, started_at, updated_at,
+				snapshot_id, files_expected, files_read, shards_total, state)
+			VALUES ($1::uuid, $2, $3, NOW(), NOW(), $4, $5, $6, $7, 'running')
 			ON CONFLICT (offer_id) DO UPDATE SET shard_step = EXCLUDED.shard_step, next_shard = EXCLUDED.next_shard,
 				started_at = CASE WHEN EXCLUDED.next_shard = 0 THEN NOW() ELSE mailing_optizmo_match_progress.started_at END,
-				updated_at = NOW()`, offerID, step, start); err != nil {
-			log.Printf("[Optizmo] offer %s: checkpoint write failed (continuing without resume): %v", offerID, err)
+				updated_at = NOW(), snapshot_id = EXCLUDED.snapshot_id, files_expected = EXCLUDED.files_expected,
+				files_read = EXCLUDED.files_read, shards_total = EXCLUDED.shards_total, state = 'running'`,
+			offerID, step, start, snap.ID, snap.FilesExpected, snap.FilesRead, shardsTotal); err != nil {
+			log.Printf("[Optizmo] offer %s: checkpoint write failed (continuing without resume, cannot reconcile): %v", offerID, err)
 			progressOK = false
 		}
 	}
 
 	suppressed := 0
 	var matches []optizmoMatch
-	for shard := start; shard*step <= pages; shard++ {
+	for shard := start; shard < shardsTotal; shard++ {
 		if err := ctx.Err(); err != nil {
 			return suppressed, nil, fmt.Errorf("bulk suppress shard %d: %w (checkpoint kept; next attempt resumes)", shard, err)
 		}
@@ -1350,9 +1437,21 @@ func suppressShardsResumable(ctx context.Context, conn *sql.Conn, offerID string
 			}
 		}
 	}
-	if progressOK {
-		conn.ExecContext(ctx, `DELETE FROM mailing_optizmo_match_progress WHERE offer_id = $1::uuid`, offerID)
+	if !progressOK {
+		return suppressed, matches, errMatchNotReconciled
 	}
+	res, err := conn.ExecContext(ctx, `
+		UPDATE mailing_optizmo_match_progress
+		   SET state = 'complete', completed_at = NOW(), completed_snapshot_id = snapshot_id, updated_at = NOW()
+		 WHERE offer_id = $1::uuid AND state = 'running' AND snapshot_id = $2 AND snapshot_id <> ''
+		   AND next_shard >= shards_total AND files_expected > 0 AND files_read = files_expected`, offerID, snap.ID)
+	if err != nil {
+		return suppressed, matches, fmt.Errorf("%w: %v", errMatchNotReconciled, err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return suppressed, matches, errMatchNotReconciled
+	}
+	log.Printf("[Optizmo] offer %s: match of %s RECONCILED complete (%d files, %d shards)", offerID, snap.ID, snap.FilesRead, shardsTotal)
 	return suppressed, matches, nil
 }
 

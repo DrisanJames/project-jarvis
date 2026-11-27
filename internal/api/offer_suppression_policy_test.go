@@ -81,11 +81,11 @@ func TestOfferPolicy_ListNextSendDate(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"mode", "max"}).AddRow("report", nil))
 	mock.ExpectQuery(`FROM mailing_offer_suppression_policy WHERE`).WithArgs(sqlmock.AnyArg(), b).WillReturnError(sql.ErrNoRows)
 	mock.ExpectQuery(`SELECT mode FROM agent_lane_modes`).WillReturnRows(sqlmock.NewRows([]string{"mode"}).AddRow("shadow"))
-	cols := []string{"name", "link", "sync", "err", "last", "failed", "prog", "adv", "dom"}
+	cols := []string{"name", "link", "sync", "err", "last", "failed", "running", "recon", "snap", "adv", "dom"}
 	mock.ExpectQuery(`FROM mailing_offers o WHERE o.id = \$1::uuid`).WithArgs(a).
-		WillReturnRows(sqlmock.NewRows(cols).AddRow("West Capital HELOC", "", false, "", nil, nil, false, false, false))
+		WillReturnRows(sqlmock.NewRows(cols).AddRow("West Capital HELOC", "", false, "", nil, nil, false, nil, "", false, false))
 	mock.ExpectQuery(`FROM mailing_offers o WHERE o.id = \$1::uuid`).WithArgs(b).
-		WillReturnRows(sqlmock.NewRows(cols).AddRow("Ethos CPM", "", true, "", time.Date(2026, 11, 26, 5, 0, 0, 0, time.UTC), nil, false, true, true))
+		WillReturnRows(sqlmock.NewRows(cols).AddRow("Ethos CPM", "", true, "", time.Date(2026, 11, 26, 5, 0, 0, 0, time.UTC), nil, false, nil, "", true, true))
 
 	rr := agentModeReq(r, http.MethodGet, "/agents/offer-suppression/policy?date=2026-11-28", "")
 	if rr.Code != http.StatusOK {

@@ -63,8 +63,11 @@ type offerPolicyRow struct {
 }
 
 func policyModeName(m worker.OfferSuppressionGateMode) string {
-	if m == worker.OfferGateBlock {
+	switch m {
+	case worker.OfferGateBlock:
 		return "enforce"
+	case worker.OfferGateUnknown:
+		return "unknown"
 	}
 	return "report"
 }

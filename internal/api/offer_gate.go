@@ -33,6 +33,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"github.com/ignite/sparkpost-monitor/internal/buildinfo"
 	"log"
 	"net/http"
 	"os"
@@ -515,6 +516,7 @@ func OfferSuppressionStatus() map[string]interface{} {
 	out["policy"] = "per offer: mailing_offer_suppression_policy, default agent_lane_modes offer_suppression_gate (GET/PUT /api/mailing/agents/offer-suppression/policy)"
 	out["recent"] = recent
 	out["send_worker"] = worker.OfferSuppressionSendStatus()
+	out["build_sha"] = buildinfo.Current().GitSHA
 	if m := currentOfferSuppMgr.Load(); m != nil {
 		out["bloom"] = m.Stats()
 	} else {

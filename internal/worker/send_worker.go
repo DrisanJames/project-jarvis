@@ -2190,9 +2190,12 @@ func (p *SendWorkerPool) processItem(item QueueItem) error {
 	// skips in EVERY mode; the offer's DB policy (report | enforce) decides what
 	// a no_data / partial / stale offer and the advertiser domain list do.
 	if item.OfferID != uuid.Nil {
-		if skipOffer, why := p.offerSuppressedAtSend(ctx, item.OfferID, item.SubscriberID, item.Email); skipOffer {
+		switch act, why := p.offerSuppressedAtSend(ctx, item.OfferID, item.SubscriberID, item.Email); act {
+		case OfferSkip:
 			atomic.AddInt64(&p.totalSkipped, 1)
 			return p.markSkipped(ctx, item.ID, why)
+		case OfferHold:
+			return p.holdOfferItem(ctx, item.ID, why)
 		}
 	}
 

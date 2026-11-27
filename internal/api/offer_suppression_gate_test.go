@@ -51,8 +51,8 @@ func expectOfferGateReads(mock sqlmock.Sqlmock, policyMode, laneMode string, dbR
 		pq.WillReturnRows(sqlmock.NewRows([]string{"mode", "max"}).AddRow(policyMode, nil))
 	}
 	mock.ExpectQuery(`FROM mailing_offers o WHERE o.id = \$1::uuid`).WithArgs(gateTestOffer).
-		WillReturnRows(sqlmock.NewRows([]string{"name", "link", "sync", "err", "last", "failed", "prog", "adv", "dom"}).
-			AddRow("West Capital HELOC (iwchelocv2)", "", false, "", nil, nil, false, advertiser, false))
+		WillReturnRows(sqlmock.NewRows([]string{"name", "link", "sync", "err", "last", "failed", "running", "recon", "snap", "adv", "dom"}).
+			AddRow("West Capital HELOC (iwchelocv2)", "", false, "", nil, nil, false, nil, "", advertiser, false))
 	mock.ExpectQuery(`SELECT domain FROM mailing_offer_suppression_domains WHERE offer_id = \$1`).
 		WithArgs(gateTestOffer).WillReturnRows(domains)
 }
@@ -111,6 +111,29 @@ func TestPlanAudience_OfferReportRowOverridesLaneAndMails(t *testing.T) {
 	offerCoverageStatus.mu.Unlock()
 	if got.Verdict != offerCoverageNoData || got.Action != "mailed" || got.Mode != worker.OfferGateReport || got.PolicySource != "offer" {
 		t.Fatalf("report must record no_data/mailed from the offer row, got %+v", got)
+	}
+}
+
+// Review 2026-11-27 item 1: a policy that cannot be read on this task refuses
+// the plan (the offer may be enforce) — it never plans as report.
+func TestPlanAudience_UnreadablePolicyRefuses(t *testing.T) {
+	worker.ResetOfferSuppressionGateModeCache()
+	t.Cleanup(worker.ResetOfferSuppressionGateModeCache)
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mock.MatchExpectationsInOrder(false)
+	mock.ExpectQuery(`FROM mailing_offer_suppressions WHERE offer_id = \$1`).WillReturnRows(sqlmock.NewRows([]string{"sid", "adv"}))
+	mock.ExpectQuery(`FROM mailing_offer_suppression_policy WHERE org_id`).
+		WillReturnError(errors.New(`pq: relation "mailing_offer_suppression_policy" does not exist`))
+	_, planErr := planPMTAAudience(context.Background(), db, fcOrgID, offerGateTestInput(), pmtaNormalizedCampaign{}, NewSuppressionMatcher(), nil)
+	if planErr == nil || !strings.Contains(planErr.Error(), "mode unknown") {
+		t.Fatalf("unreadable policy must refuse the plan, got %v", planErr)
+	}
+	if sha, ok := OfferSuppressionStatus()["build_sha"].(string); !ok || sha == "" {
+		t.Fatal("/health.offer_suppression must carry the task's build sha")
 	}
 }
 
@@ -197,64 +220,193 @@ func TestParseOptizmoZip_ReadsEveryFile(t *testing.T) {
 	}
 }
 
-// Resume: a fresh checkpoint restarts at next_shard with the stored step.
-func TestSuppressShardsResumable_ResumesFromCheckpoint(t *testing.T) {
+// --- matcher snapshot reconciliation (review 2026-11-27 item 4) ---
+
+var snapA = optizmoSnapshot{ID: "sha256:aaaa", FilesExpected: 3, FilesRead: 3}
+
+func progressRow(step, next int64, fresh bool, snap, state string) *sqlmock.Rows {
+	return sqlmock.NewRows([]string{"step", "next", "fresh", "snap", "state"}).AddRow(step, next, fresh, snap, state)
+}
+
+func shardOK(mock sqlmock.Sqlmock, lo, hi string) {
+	mock.ExpectQuery(`INSERT INTO mailing_offer_suppressions`).WithArgs(defaultOrgID, gateTestOffer, lo, hi).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "email", "hash", "inserted"}).AddRow("s1", "a@b.com", "h", 1))
+}
+
+func checkpoint(mock sqlmock.Sqlmock, next int64) {
+	mock.ExpectExec(`UPDATE mailing_optizmo_match_progress SET next_shard`).WithArgs(gateTestOffer, next).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+}
+
+const reconcileRE = `SET state = 'complete', completed_at = NOW\(\), completed_snapshot_id = snapshot_id`
+
+func matcherConn(t *testing.T) (*sql.Conn, sqlmock.Sqlmock) {
+	t.Helper()
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return conn, mock
+}
+
+// Kill mid-shards, restart TWICE on the same snapshot: run 1 commits shard 0
+// and dies; run 2 resumes at 1, commits it and dies; run 3 resumes at 2,
+// finishes and reconciles. Only run 3 marks the match complete.
+func TestMatcher_KillMidShardsRestartTwiceReconcilesOnce(t *testing.T) {
+	// 250 pages, stored step 100 → shards 0,1,2 (shards_total 3).
+	conn, mock := matcherConn(t)
+	mock.ExpectQuery(`pg_relation_size`).WillReturnRows(sqlmock.NewRows([]string{"p"}).AddRow(250))
+	mock.ExpectQuery(`FROM mailing_optizmo_match_progress WHERE offer_id`).WillReturnRows(progressRow(100, 0, true, snapA.ID, "running"))
+	mock.ExpectExec(`INSERT INTO mailing_optizmo_match_progress`).
+		WithArgs(gateTestOffer, int64(100), int64(0), snapA.ID, 3, 3, int64(3)).WillReturnResult(sqlmock.NewResult(0, 1))
+	shardOK(mock, "(0,0)", "(100,0)")
+	checkpoint(mock, 1)
+	mock.ExpectQuery(`INSERT INTO mailing_offer_suppressions`).WillReturnError(errors.New("pq: canceling statement due to user request"))
+	if _, _, err := suppressShardsResumable(context.Background(), conn, gateTestOffer, snapA, false); err == nil || errors.Is(err, errMatchNotReconciled) {
+		t.Fatalf("run 1 must fail on shard 1 (not a reconcile verdict): %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+
+	conn, mock = matcherConn(t)
+	mock.ExpectQuery(`pg_relation_size`).WillReturnRows(sqlmock.NewRows([]string{"p"}).AddRow(250))
+	mock.ExpectQuery(`FROM mailing_optizmo_match_progress WHERE offer_id`).WillReturnRows(progressRow(100, 1, true, snapA.ID, "running"))
+	mock.ExpectExec(`INSERT INTO mailing_optizmo_match_progress`).
+		WithArgs(gateTestOffer, int64(100), int64(1), snapA.ID, 3, 3, int64(3)).WillReturnResult(sqlmock.NewResult(0, 1))
+	shardOK(mock, "(100,0)", "(200,0)")
+	checkpoint(mock, 2)
+	mock.ExpectQuery(`INSERT INTO mailing_offer_suppressions`).WillReturnError(errors.New("pq: canceling statement due to user request"))
+	if _, _, err := suppressShardsResumable(context.Background(), conn, gateTestOffer, snapA, false); err == nil {
+		t.Fatal("run 2 must fail on shard 2")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("run 2 must resume at shard 1: %v", err)
+	}
+
+	conn, mock = matcherConn(t)
+	mock.ExpectQuery(`pg_relation_size`).WillReturnRows(sqlmock.NewRows([]string{"p"}).AddRow(250))
+	mock.ExpectQuery(`FROM mailing_optizmo_match_progress WHERE offer_id`).WillReturnRows(progressRow(100, 2, true, snapA.ID, "running"))
+	mock.ExpectExec(`INSERT INTO mailing_optizmo_match_progress`).
+		WithArgs(gateTestOffer, int64(100), int64(2), snapA.ID, 3, 3, int64(3)).WillReturnResult(sqlmock.NewResult(0, 1))
+	shardOK(mock, "(200,0)", "(300,0)")
+	checkpoint(mock, 3)
+	mock.ExpectExec(reconcileRE).WithArgs(gateTestOffer, snapA.ID).WillReturnResult(sqlmock.NewResult(0, 1))
+	n, _, err := suppressShardsResumable(context.Background(), conn, gateTestOffer, snapA, false)
+	if err != nil || n != 1 {
+		t.Fatalf("run 3 must finish and reconcile: n=%d err=%v", n, err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("run 3 must resume at shard 2 and reconcile: %v", err)
+	}
+}
+
+// A checkpoint for a DIFFERENT zip restarts at shard 0 (with this snapshot).
+func TestMatcher_DifferentSnapshotRestartsAtZero(t *testing.T) {
+	conn, mock := matcherConn(t)
+	mock.ExpectQuery(`pg_relation_size`).WillReturnRows(sqlmock.NewRows([]string{"p"}).AddRow(250))
+	mock.ExpectQuery(`FROM mailing_optizmo_match_progress WHERE offer_id`).WillReturnRows(progressRow(100, 2, true, "sha256:OLD", "running"))
+	mock.ExpectExec(`INSERT INTO mailing_optizmo_match_progress`).
+		WithArgs(gateTestOffer, int64(250/suppressShardCount+1), int64(0), snapA.ID, 3, 3, sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(`INSERT INTO mailing_offer_suppressions`).WithArgs(defaultOrgID, gateTestOffer, "(0,0)", "(1,0)").
+		WillReturnError(errors.New("pq: canceling statement due to user request"))
+	if _, _, err := suppressShardsResumable(context.Background(), conn, gateTestOffer, snapA, false); err == nil || !strings.Contains(err.Error(), "shard 0") {
+		t.Fatalf("want the run to start at shard 0, got %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("a different snapshot must restart at shard 0: %v", err)
+	}
+}
+
+// The guarded reconcile UPDATE matching no row (snapshot changed under us,
+// files_read != files_expected, shards short) = NOT complete.
+func TestMatcher_ReconcileGuardRefusesIncomplete(t *testing.T) {
+	short := optizmoSnapshot{ID: snapA.ID, FilesExpected: 3, FilesRead: 2} // one file failed mid-zip
+	conn, mock := matcherConn(t)
+	mock.ExpectQuery(`pg_relation_size`).WillReturnRows(sqlmock.NewRows([]string{"p"}).AddRow(250))
+	mock.ExpectQuery(`FROM mailing_optizmo_match_progress WHERE offer_id`).WillReturnRows(progressRow(100, 2, true, snapA.ID, "running"))
+	mock.ExpectExec(`INSERT INTO mailing_optizmo_match_progress`).WillReturnResult(sqlmock.NewResult(0, 1))
+	shardOK(mock, "(200,0)", "(300,0)")
+	checkpoint(mock, 3)
+	mock.ExpectExec(reconcileRE).WithArgs(gateTestOffer, snapA.ID).WillReturnResult(sqlmock.NewResult(0, 0))
+	if _, _, err := suppressShardsResumable(context.Background(), conn, gateTestOffer, short, false); !errors.Is(err, errMatchNotReconciled) {
+		t.Fatalf("want errMatchNotReconciled, got %v", err)
+	}
+	// Checkpoint unreadable (table missing): shards still commit, never "complete".
+	conn, mock = matcherConn(t)
+	mock.ExpectQuery(`pg_relation_size`).WillReturnRows(sqlmock.NewRows([]string{"p"}).AddRow(1))
+	mock.ExpectQuery(`FROM mailing_optizmo_match_progress WHERE offer_id`).WillReturnError(errors.New(`relation "mailing_optizmo_match_progress" does not exist`))
+	shardOK(mock, "(0,0)", "(1,0)")
+	shardOK(mock, "(1,0)", "(2,0)")
+	if _, _, err := suppressShardsResumable(context.Background(), conn, gateTestOffer, snapA, false); !errors.Is(err, errMatchNotReconciled) {
+		t.Fatalf("no checkpoint table must never reconcile: %v", err)
+	}
+}
+
+// The reconcile SQL itself carries every guard (pinned: removing one is a
+// visible diff, and this test names them).
+func TestMatcher_ReconcileSQLGuards(t *testing.T) {
+	src, err := os.ReadFile("optizmo_handlers.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range []string{"state = 'running'", "snapshot_id = $2", "next_shard >= shards_total", "files_expected > 0", "files_read = files_expected"} {
+		if !strings.Contains(string(src), g) {
+			t.Errorf("reconcile guard missing: %s", g)
+		}
+	}
+}
+
+// Kill mid-zip: an entry that fails to read leaves FilesRead < FilesExpected
+// and the parse errors, so no match (and no completion) starts.
+func TestParseOptizmoZip_CorruptEntryNotCounted(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, n := range []string{"a_md5.txt", "b_md5.txt"} {
+		w, _ := zw.CreateHeader(&zip.FileHeader{Name: n, Method: zip.Store})
+		w.Write([]byte(strings.Repeat("d41d8cd98f00b204e9800998ecf8427e\n", 50)))
+	}
+	zw.Close()
+	raw := buf.Bytes()
+	// Corrupt the SECOND entry's payload → CRC mismatch on read.
+	idx := bytes.LastIndex(raw, []byte("d41d8cd98f00b204e9800998ecf8427e"))
+	raw[idx] = 'x'
+	zr, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := &optizmoDownloadResult{}
+	var out bytes.Buffer
+	perr := parseOptizmoZip(zr.File, bufio.NewWriter(&out), res, "test")
+	if perr == nil || res.FilesExpected != 2 || len(res.FilesRead) != 1 {
+		t.Fatalf("want error with 1 of 2 files read, got err=%v expected=%d read=%v", perr, res.FilesExpected, res.FilesRead)
+	}
+	if err := recordEmptySnapshotComplete(context.Background(), nil, gateTestOffer, res.snapshot()); !errors.Is(err, errMatchNotReconciled) {
+		t.Fatalf("an incompletely read zip must never record completion: %v", err)
+	}
+}
+
+// Overlapping run: the second caller does not get the advisory lock and writes
+// NOTHING (no checkpoint, no shard).
+func TestMatcher_OverlappingRunRefusedByLock(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	conn, err := db.Conn(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	mock.ExpectQuery(`pg_relation_size`).WillReturnRows(sqlmock.NewRows([]string{"p"}).AddRow(250))
-	mock.ExpectQuery(`FROM mailing_optizmo_match_progress WHERE offer_id`).
-		WillReturnRows(sqlmock.NewRows([]string{"step", "next", "fresh"}).AddRow(100, 2, true))
-	mock.ExpectExec(`INSERT INTO mailing_optizmo_match_progress`).WithArgs(gateTestOffer, int64(100), int64(2)).
-		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectQuery(`INSERT INTO mailing_offer_suppressions`).WithArgs(defaultOrgID, gateTestOffer, "(200,0)", "(300,0)").
-		WillReturnRows(sqlmock.NewRows([]string{"id", "email", "hash", "inserted"}).AddRow("s1", "a@b.com", "h", 1))
-	mock.ExpectExec(`UPDATE mailing_optizmo_match_progress SET next_shard`).WithArgs(gateTestOffer, int64(3)).
-		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec(`DELETE FROM mailing_optizmo_match_progress`).WillReturnResult(sqlmock.NewResult(0, 1))
-
-	n, matches, err := suppressShardsResumable(context.Background(), conn, gateTestOffer, false)
-	if err != nil || n != 1 || matches != nil {
-		t.Fatalf("resume run: n=%d matches=%v err=%v", n, matches, err)
+	mock.ExpectQuery(`pg_try_advisory_lock`).WillReturnRows(sqlmock.NewRows([]string{"ok"}).AddRow(false))
+	_, _, _, merr := matchAndSuppressFromHashFile(context.Background(), db, gateTestOffer, "/nonexistent", snapA)
+	if !errors.Is(merr, errOfferMatchBusy) {
+		t.Fatalf("want errOfferMatchBusy, got %v", merr)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatalf("must resume at shard 2 with step 100 and only run shard 2: %v", err)
-	}
-}
-
-// A run cut short after shard 0 (the 2 h cycle deadline cancelling the
-// statement — Ethos every night 11-21..11-26) keeps shard 0 committed and its
-// checkpoint at next_shard=1: the DELETE never runs.
-func TestSuppressShardsResumable_CutShortKeepsCheckpoint(t *testing.T) {
-	db, mock, _ := sqlmock.New()
-	defer db.Close()
-	conn, _ := db.Conn(context.Background())
-	defer conn.Close()
-	mock.ExpectQuery(`pg_relation_size`).WillReturnRows(sqlmock.NewRows([]string{"p"}).AddRow(25500))
-	mock.ExpectQuery(`FROM mailing_optizmo_match_progress WHERE offer_id`).WillReturnRows(sqlmock.NewRows([]string{"step", "next", "fresh"}))
-	mock.ExpectExec(`INSERT INTO mailing_optizmo_match_progress`).WithArgs(gateTestOffer, int64(25500/suppressShardCount+1), int64(0)).
-		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectQuery(`INSERT INTO mailing_offer_suppressions`).WithArgs(defaultOrgID, gateTestOffer, "(0,0)", "(100,0)").
-		WillReturnRows(sqlmock.NewRows([]string{"id", "email", "hash", "inserted"}).AddRow("s1", "a@b.com", "h", 1))
-	mock.ExpectExec(`UPDATE mailing_optizmo_match_progress SET next_shard`).WithArgs(gateTestOffer, int64(1)).
-		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectQuery(`INSERT INTO mailing_offer_suppressions`).WithArgs(defaultOrgID, gateTestOffer, "(100,0)", "(200,0)").
-		WillReturnError(errors.New("pq: canceling statement due to user request"))
-	mock.ExpectExec(`DELETE FROM mailing_optizmo_match_progress`).WillReturnResult(sqlmock.NewResult(0, 1))
-
-	n, _, err := suppressShardsResumable(context.Background(), conn, gateTestOffer, false)
-	if err == nil || !strings.Contains(err.Error(), "bulk suppress shard 1") || n != 1 {
-		t.Fatalf("want shard-1 error with shard 0 counted, got n=%d err=%v", n, err)
-	}
-	if err := mock.ExpectationsWereMet(); err == nil || !strings.Contains(err.Error(), "DELETE FROM mailing_optizmo_match_progress") {
-		t.Fatalf("checkpoint must survive a cut-short run (DELETE must not run), got: %v", err)
+		t.Fatal(err)
 	}
 }
 

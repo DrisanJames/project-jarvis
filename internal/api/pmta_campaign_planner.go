@@ -847,6 +847,11 @@ func planPMTAAudience(
 	offerDomainWouldDeny := 0
 	if offerID != "" {
 		offerPolicy := worker.ResolveOfferSuppressionPolicy(ctx, db, orgID, offerID)
+		if !offerPolicy.Known() {
+			// Fail closed (review 2026-11-27): the offer may be enforce and its
+			// policy cannot be read on this task — refuse, never plan as report.
+			return pmtaAudiencePlan{}, fmt.Errorf("offer suppression gate: policy for offer %s could not be read on this task (mode unknown) — plan refused (fail-closed); retry the deploy", offerID)
+		}
 		offerGateMode = offerPolicy.Mode
 		var bloomElems uint64
 		if useBloomForOffer {

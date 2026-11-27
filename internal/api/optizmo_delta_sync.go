@@ -328,6 +328,9 @@ func (w *OptizmoDeltaSyncWorker) syncOffer(ctx context.Context, offer syncOfferR
 			 SET status = 'completed', audience_count = 0, suppressed_count = 0, completed_at = NOW(), progress_pct = 100, progress_message = 'Complete — empty list'
 			 WHERE id = $1`, jobID)
 		w.updateOfferSyncSuccess(ctx, offer.ID)
+		if err := recordEmptySnapshotComplete(ctx, w.db, offer.ID, dlResult.snapshot()); err != nil {
+			log.Printf("[DeltaSync] %s: empty list completion not recorded (coverage stays partial): %v", logPrefix, err)
+		}
 		log.Printf("[DeltaSync] %s: empty list — marked synced", logPrefix)
 		return
 	}
@@ -335,7 +338,7 @@ func (w *OptizmoDeltaSyncWorker) syncOffer(ctx context.Context, offer syncOfferR
 	w.db.ExecContext(ctx,
 		`UPDATE mailing_optizmo_scrub_jobs SET progress_pct = 50, progress_message = 'Matching subscribers…' WHERE id = $1`, jobID)
 
-	audienceCount, suppressedCount, _, matchErr := matchAndSuppressOnConn(ctx, conn, offer.ID, dlResult.HashFilePath, false)
+	audienceCount, suppressedCount, _, matchErr := matchAndSuppressOnConn(ctx, conn, offer.ID, dlResult.HashFilePath, dlResult.snapshot(), false)
 	if matchErr != nil {
 		errMsg := fmt.Sprintf("subscriber matching failed: %v", matchErr)
 		log.Printf("[DeltaSync] %s: %s", logPrefix, errMsg)
