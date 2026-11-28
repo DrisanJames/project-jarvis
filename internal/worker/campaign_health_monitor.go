@@ -31,6 +31,13 @@ type CampaignHealthMonitor struct {
 	// checkStalledDrain dedup: campaign id → last alert time (in-memory,
 	// 1h cooldown). Only touched from the monitor loop goroutine.
 	drainAlertedAt map[string]time.Time
+
+	// checkStalledDrain progress gate: campaign id → mailing_campaigns.sent_count
+	// at the previous check. A candidate whose sent_count moved since then (or
+	// that has no baseline yet, e.g. the first check after a boot) is still
+	// draining, not stalled, and is not posted (2026-11-28: 188 posts in 14 days,
+	// every sampled one on a campaign still sending).
+	drainSentSeen map[string]int64
 }
 
 // SMSAlerter is the minimum surface the health monitor needs in order to
@@ -735,16 +742,33 @@ func (m *CampaignHealthMonitor) checkStalledDrain() {
 		Queued    int64
 		OldestDue time.Time
 	}
+	if m.drainSentSeen == nil {
+		m.drainSentSeen = make(map[string]int64)
+	}
+	seen := make(map[string]int64)
 	var stalled []drainCampaign
 	var recipients int64
+	returned, progressing := 0, 0
 	for rows.Next() {
 		var dc drainCampaign
-		if err := rows.Scan(&dc.ID, &dc.Name, &dc.Queued, &dc.OldestDue); err != nil {
+		var sent int64
+		if err := rows.Scan(&dc.ID, &dc.Name, &dc.Queued, &dc.OldestDue, &sent); err != nil {
+			continue
+		}
+		returned++
+		seen[dc.ID] = sent
+		// Still sending (sent_count moved since the last check) or no baseline
+		// yet: not a stalled drain. Ordered by oldest_due, so stalled[0] stays
+		// the oldest reportable row.
+		if prev, ok := m.drainSentSeen[dc.ID]; !ok || sent > prev {
+			progressing++
 			continue
 		}
 		stalled = append(stalled, dc)
 		recipients += dc.Queued
 	}
+	// Keep only ids returned this run, so the map stays bounded.
+	m.drainSentSeen = seen
 	if err := rows.Err(); err != nil {
 		log.Printf("[HealthMonitor] stalled-drain rows error: %v", err)
 	}
@@ -756,7 +780,7 @@ func (m *CampaignHealthMonitor) checkStalledDrain() {
 	// N and M come from the returned rows unless the LIMIT was hit; only then
 	// pay for the companion aggregate over the same CTE.
 	total := len(stalled)
-	if len(stalled) >= stalledDrainLimit {
+	if returned >= stalledDrainLimit && progressing == 0 {
 		var n, sum int64
 		if err := m.db.QueryRowContext(ctx, stalledDrainCountSQL(), pq.Array(muted)).Scan(&n, &sum); err != nil {
 			log.Printf("[HealthMonitor] stalled-drain count error (headline uses %d rows): %v", len(stalled), err)
@@ -879,7 +903,7 @@ func (m *CampaignHealthMonitor) completeFinishedCampaigns() {
 // stalledDrainRowsSQL is the per-campaign select: CTE first, then SELECT.
 func stalledDrainRowsSQL() string {
 	return stalledDrainCTE + `
-		SELECT c.id, COALESCE(c.name, ''), q.queued, q.oldest_due` + stalledDrainFrom + `
+		SELECT c.id, COALESCE(c.name, ''), q.queued, q.oldest_due, COALESCE(c.sent_count, 0)` + stalledDrainFrom + `
 		ORDER BY q.oldest_due ASC
 		LIMIT ` + fmt.Sprint(stalledDrainLimit)
 }

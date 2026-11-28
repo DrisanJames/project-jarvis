@@ -308,7 +308,7 @@ func (a assertErr) Error() string { return string(a) }
 // in prod for an hour while 19 campaigns sat on 265k overdue rows. Anchor the
 // regex at the start of the statement so the SELECT-before-WITH shape can never
 // pass again.
-const stalledDrainRowsRE = `^\s*WITH q AS \(\s+SELECT campaign_id, COUNT\(\*\) AS queued, MIN\(scheduled_at\) AS oldest_due\s+FROM mailing_campaign_queue\s+WHERE status = 'queued'\s+AND scheduled_at < NOW\(\) - interval '30 minutes'\s+GROUP BY campaign_id\s+\)\s+SELECT c.id, COALESCE\(c.name, ''\), q.queued, q.oldest_due\s+FROM q`
+const stalledDrainRowsRE = `^\s*WITH q AS \(\s+SELECT campaign_id, COUNT\(\*\) AS queued, MIN\(scheduled_at\) AS oldest_due\s+FROM mailing_campaign_queue\s+WHERE status = 'queued'\s+AND scheduled_at < NOW\(\) - interval '30 minutes'\s+GROUP BY campaign_id\s+\)\s+SELECT c.id, COALESCE\(c.name, ''\), q.queued, q.oldest_due, COALESCE\(c.sent_count, 0\)\s+FROM q`
 
 const stalledDrainCountRE = `^\s*WITH q AS \(.*\)\s+SELECT COUNT\(\*\), COALESCE\(SUM\(q.queued\), 0\)\s+FROM q`
 
@@ -328,9 +328,17 @@ func TestStalledDrainSQLComposes(t *testing.T) {
 }
 
 func drainRows(now time.Time) *sqlmock.Rows {
-	return sqlmock.NewRows([]string{"id", "name", "queued", "oldest_due"}).
-		AddRow("camp-d1", "11042026 - DB - InsHome", int64(3585), now.Add(-7*time.Hour)).
-		AddRow("camp-d2", "11042026 - MH - InsHome", int64(415), now.Add(-2*time.Hour))
+	return sqlmock.NewRows(drainCols).
+		AddRow("camp-d1", "11042026 - DB - InsHome", int64(3585), now.Add(-7*time.Hour), int64(1000)).
+		AddRow("camp-d2", "11042026 - MH - InsHome", int64(415), now.Add(-2*time.Hour), int64(2000))
+}
+
+var drainCols = []string{"id", "name", "queued", "oldest_due", "sent_count"}
+
+// seedDrainBaseline records the sent_count drainRows returns, so the next
+// check sees both campaigns as NOT progressing (a real stall).
+func seedDrainBaseline(m *CampaignHealthMonitor) {
+	m.drainSentSeen = map[string]int64{"camp-d1": 1000, "camp-d2": 2000}
 }
 
 func TestStalledDrainSQL_AgeBoundAndCriterion(t *testing.T) {
@@ -358,6 +366,7 @@ func TestCheckStalledDrain_PostsOneRollUp(t *testing.T) {
 	m, mock := newDrainMonitor(t, alerter)
 
 	now := time.Now()
+	seedDrainBaseline(m)
 	// < LIMIT rows → N/M from the rows, no companion aggregate.
 	mock.ExpectQuery(stalledDrainRowsRE).WithArgs(pq.Array([]string{})).WillReturnRows(drainRows(now))
 	m.checkStalledDrain()
@@ -377,9 +386,12 @@ func TestCheckStalledDrain_LimitHitUsesAggregate(t *testing.T) {
 	m, mock := newDrainMonitor(t, alerter)
 
 	now := time.Now()
-	rows := sqlmock.NewRows([]string{"id", "name", "queued", "oldest_due"})
+	rows := sqlmock.NewRows(drainCols)
+	m.drainSentSeen = map[string]int64{}
 	for i := 0; i < stalledDrainLimit; i++ {
-		rows.AddRow(fmt.Sprintf("camp-%d", i), fmt.Sprintf("Cell %d", i), int64(100), now.Add(-time.Duration(300-i)*time.Minute))
+		id := fmt.Sprintf("camp-%d", i)
+		rows.AddRow(id, fmt.Sprintf("Cell %d", i), int64(100), now.Add(-time.Duration(300-i)*time.Minute), int64(50))
+		m.drainSentSeen[id] = 50
 	}
 	mock.ExpectQuery(stalledDrainRowsRE).WillReturnRows(rows)
 	mock.ExpectQuery(stalledDrainCountRE).
@@ -399,6 +411,7 @@ func TestCheckStalledDrain_CooldownSuppressesSecondTick(t *testing.T) {
 	m, mock := newDrainMonitor(t, alerter)
 
 	now := time.Now()
+	seedDrainBaseline(m)
 	mock.ExpectQuery(stalledDrainRowsRE).WithArgs(pq.Array([]string{})).WillReturnRows(drainRows(now))
 	m.checkStalledDrain()
 	require.Len(t, alerter.calls, 1)
@@ -408,7 +421,7 @@ func TestCheckStalledDrain_CooldownSuppressesSecondTick(t *testing.T) {
 	// the DB returns nothing reportable → no post.
 	mock.ExpectQuery(stalledDrainRowsRE).
 		WithArgs(sqlmock.AnyArg()).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "name", "queued", "oldest_due"}))
+		WillReturnRows(sqlmock.NewRows(drainCols))
 	m.checkStalledDrain()
 	require.Len(t, alerter.calls, 1, "second tick inside cooldown must not post")
 
@@ -416,6 +429,7 @@ func TestCheckStalledDrain_CooldownSuppressesSecondTick(t *testing.T) {
 	for id := range m.drainAlertedAt {
 		m.drainAlertedAt[id] = now.Add(-stalledDrainCooldown - time.Minute)
 	}
+	seedDrainBaseline(m)
 	mock.ExpectQuery(stalledDrainRowsRE).WithArgs(pq.Array([]string{})).WillReturnRows(drainRows(now))
 	m.checkStalledDrain()
 	require.Len(t, alerter.calls, 2, "post again after cooldown")
@@ -429,7 +443,7 @@ func TestCheckStalledDrain_MutedIdsPassedAsExcluded(t *testing.T) {
 
 	mock.ExpectQuery(stalledDrainRowsRE).
 		WithArgs(pq.Array([]string{"camp-d1"})).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "name", "queued", "oldest_due"}))
+		WillReturnRows(sqlmock.NewRows(drainCols))
 	m.checkStalledDrain()
 
 	assert.Empty(t, alerter.calls)
@@ -440,11 +454,50 @@ func TestCheckStalledDrain_FailedPostDoesNotMute(t *testing.T) {
 	alerter := &fakeAlerter{err: assertErr("slack down")}
 	m, mock := newDrainMonitor(t, alerter)
 
+	seedDrainBaseline(m)
 	mock.ExpectQuery(stalledDrainRowsRE).WillReturnRows(drainRows(time.Now()))
 	m.checkStalledDrain()
 
 	require.Len(t, alerter.calls, 1)
 	assert.Empty(t, m.drainAlertedAt, "failed post must retry next tick")
+	assert.NoError(t, mock.ExpectationsWereMet())
+}
+
+// A campaign whose sent_count moved since the last check is still draining:
+// no post. Only the non-moving one is reported. (2026-11-28: the HT/MH/DB
+// YF-EHSWITCHERS cells paged with sends landing the same minute.)
+func TestCheckStalledDrain_ProgressingCampaignNotPosted(t *testing.T) {
+	alerter := &fakeAlerter{}
+	m, mock := newDrainMonitor(t, alerter)
+	now := time.Now()
+	m.drainSentSeen = map[string]int64{"camp-d1": 900, "camp-d2": 2000} // d1 sent 100 since
+
+	mock.ExpectQuery(stalledDrainRowsRE).WillReturnRows(drainRows(now))
+	m.checkStalledDrain()
+
+	require.Len(t, alerter.calls, 1)
+	lines := strings.Split(alerter.calls[0].Body, "\n")
+	assert.Equal(t, fmt.Sprintf("1 campaign past window still draining · 415 recipients · oldest due %s UTC",
+		now.Add(-2*time.Hour).UTC().Format("15:04")), lines[0])
+	assert.NotContains(t, alerter.calls[0].Body, "DB - InsHome")
+	assert.Equal(t, map[string]int64{"camp-d1": 1000, "camp-d2": 2000}, m.drainSentSeen)
+	assert.NoError(t, mock.ExpectationsWereMet())
+}
+
+// No baseline (first check after a boot): record, don't post; a stall that
+// persists posts on the next check.
+func TestCheckStalledDrain_NoBaselineWaitsOneCheck(t *testing.T) {
+	alerter := &fakeAlerter{}
+	m, mock := newDrainMonitor(t, alerter)
+	now := time.Now()
+
+	mock.ExpectQuery(stalledDrainRowsRE).WillReturnRows(drainRows(now))
+	m.checkStalledDrain()
+	assert.Empty(t, alerter.calls, "no baseline → no post")
+
+	mock.ExpectQuery(stalledDrainRowsRE).WillReturnRows(drainRows(now))
+	m.checkStalledDrain()
+	require.Len(t, alerter.calls, 1, "unchanged sent_count on the next check → post")
 	assert.NoError(t, mock.ExpectationsWereMet())
 }
 
