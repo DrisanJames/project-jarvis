@@ -265,17 +265,35 @@ func ResolveOfferSuppressionPolicy(ctx context.Context, db offerGateRowQuerier, 
 		failing := e.lastErrAt.After(e.at)
 		offerPolicyCache.mu.Unlock()
 		if launch {
-			offerGateRefreshWG.Add(1)
-			go func() {
-				defer offerGateRefreshWG.Done()
-				rctx, cancel := context.WithTimeout(context.Background(), offerGateAsyncReadTimeout)
-				defer cancel()
-				if pol, err := readOfferPolicy(rctx, db, orgID, offerID); err != nil {
+			if _, pool := db.(*sql.DB); pool {
+				offerGateRefreshWG.Add(1)
+				go func() {
+					defer offerGateRefreshWG.Done()
+					rctx, cancel := context.WithTimeout(context.Background(), offerGateAsyncReadTimeout)
+					defer cancel()
+					if pol, err := readOfferPolicy(rctx, db, orgID, offerID); err != nil {
+						notePolicyError(key, err)
+					} else {
+						storePolicy(key, pol)
+					}
+				}()
+			} else {
+				// The caller holds ONE connection (the audience planner's pinned
+				// *sql.Conn / *sql.Tx). A background read on it races the caller's
+				// next statement and kills the connection (2026-11-27: 25 campaign
+				// plans failed "connection is already closed"). Re-read inline, on
+				// the caller's goroutine; an error keeps the last known policy.
+				rctx, cancel := context.WithTimeout(ctx, offerGateSyncReadTimeout)
+				pol, err := readOfferPolicy(rctx, db, orgID, offerID)
+				cancel()
+				if err != nil {
 					notePolicyError(key, err)
-				} else {
-					storePolicy(key, pol)
+					p.Source = "held_last_known"
+					return p
 				}
-			}()
+				storePolicy(key, pol)
+				return pol
+			}
 		}
 		if failing {
 			p.Source = "held_last_known"

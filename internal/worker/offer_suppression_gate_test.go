@@ -661,3 +661,50 @@ func TestObservability_HealthRowsSurfaceTotalLoss(t *testing.T) {
 		t.Fatalf("cap: %d rows, %d omitted", len(rows), omitted)
 	}
 }
+
+// Regression 2026-11-27 (25 campaign plans failed "connection is already
+// closed"): a caller holding ONE connection (the audience planner's *sql.Conn)
+// must get its stale-policy re-read INLINE, never on a background goroutine
+// that races the caller's next statement on the same connection.
+func TestResolveOfferSuppressionPolicy_SingleConnRereadsInline(t *testing.T) {
+	db, mock, _ := sqlmock.New()
+	defer db.Close()
+	t.Cleanup(ResetOfferSuppressionGateModeCache)
+	ResetOfferSuppressionGateModeCache()
+	ctx, off := context.Background(), gateOffer.String()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	const polRE = `FROM mailing_offer_suppression_policy WHERE org_id = \$1::uuid AND offer_id = \$2::uuid`
+	mock.ExpectQuery(polRE).WillReturnRows(sqlmock.NewRows([]string{"mode", "max"}).AddRow("report", nil))
+	if p := ResolveOfferSuppressionPolicy(ctx, conn, "", off); p.Mode != OfferGateReport {
+		t.Fatalf("first read: %+v", p)
+	}
+	// Age the entry past the TTL.
+	offerPolicyCache.mu.Lock()
+	for _, e := range offerPolicyCache.m {
+		e.at = time.Now().Add(-2 * offerGateModeTTL)
+	}
+	offerPolicyCache.mu.Unlock()
+	mock.ExpectQuery(polRE).WillReturnRows(sqlmock.NewRows([]string{"mode", "max"}).AddRow("enforce", 24.0))
+	p := ResolveOfferSuppressionPolicy(ctx, conn, "", off)
+	// Inline: the re-read is complete, and its result returned, before Resolve returns.
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("stale re-read on a single connection must be done before return: %v", err)
+	}
+	if p.Mode != OfferGateBlock || p.MaxAgeHours != 24 {
+		t.Fatalf("inline re-read result must be returned: %+v", p)
+	}
+	// A failed inline re-read keeps the last known policy.
+	offerPolicyCache.mu.Lock()
+	for _, e := range offerPolicyCache.m {
+		e.at = time.Now().Add(-2 * offerGateModeTTL)
+	}
+	offerPolicyCache.mu.Unlock()
+	mock.ExpectQuery(polRE).WillReturnError(errors.New("boom"))
+	if p := ResolveOfferSuppressionPolicy(ctx, conn, "", off); p.Mode != OfferGateBlock || p.Source != "held_last_known" {
+		t.Fatalf("failed re-read keeps last known: %+v", p)
+	}
+}
