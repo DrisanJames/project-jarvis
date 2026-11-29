@@ -299,6 +299,10 @@ type OutboxSelfCheck struct {
 	// progress probe errored (AP-2D0D2BA2). Reset on any tick that measures.
 	backlogProgressErrs int
 
+	// oldestProgressErrs counts consecutive ticks on which the oldest-queued
+	// progress probe errored. Reset on any tick that measures.
+	oldestProgressErrs int
+
 	// Rate-collapse alarm (invSendRateFloor). Config read at construction.
 	rateFloor         int64
 	rateFloorEnabled  bool
@@ -876,6 +880,19 @@ func (c *OutboxSelfCheck) setBacklogProgressErrs(n int) {
 	c.mu.Unlock()
 }
 
+func (c *OutboxSelfCheck) incOldestProgressErrs() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.oldestProgressErrs++
+	return c.oldestProgressErrs
+}
+
+func (c *OutboxSelfCheck) setOldestProgressErrs(n int) {
+	c.mu.Lock()
+	c.oldestProgressErrs = n
+	c.mu.Unlock()
+}
+
 // checkOldestQueuedStuck distinguishes "queue is deep because of a hot send"
 // from "queue has a stuck head because scheduling is broken". A single row
 // older than 1 hour in 'queued' usually means the scheduler stopped firing
@@ -897,13 +914,14 @@ func (c *OutboxSelfCheck) checkOldestQueuedStuck(ctx context.Context) {
 		return
 	}
 	if ageSec <= oldestQueuedAgeThresholdSec {
+		c.setOldestProgressErrs(0)
 		return
 	}
 	// A gentle-throttled wave keeps its head row queued for hours while the
 	// campaign drains steadily, so age alone pages on healthy sends (AP-04808EED,
 	// 659 pages / 14d). Page only when the campaign owning the oldest queued row
 	// has sent nothing in oldestQueuedProgressWindow. Runs only on an age breach;
-	// on a query error it falls through and pages (fail open).
+	// a query error pages only after backlogProgressErrPageAfter consecutive ticks.
 	var draining bool
 	err = c.runWithTimeout(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		return tx.QueryRowContext(ctx, `
@@ -921,8 +939,16 @@ func (c *OutboxSelfCheck) checkOldestQueuedStuck(ctx context.Context) {
 	`, oldestQueuedProgressWindow).Scan(&draining)
 	})
 	if err != nil {
-		log.Printf("[OutboxSelfCheck] oldest-queued progress query failed (paging anyway): %v", err)
-	} else if draining {
+		// One statement timeout under DB load is not a stuck head (11-29 12:25Z:
+		// the probe timed out once while the owning campaign sent every minute).
+		// Page only once it repeats on backlogProgressErrPageAfter ticks.
+		n := c.incOldestProgressErrs()
+		if n < backlogProgressErrPageAfter {
+			log.Printf("[OutboxSelfCheck] oldest-queued progress query failed (%d/%d consecutive, not paging): %v", n, backlogProgressErrPageAfter, err)
+			return
+		}
+		log.Printf("[OutboxSelfCheck] oldest-queued progress query failed %d consecutive ticks (paging): %v", n, err)
+	} else if c.setOldestProgressErrs(0); draining {
 		log.Printf("[OutboxSelfCheck] oldest queued row %ds old but its campaign sent within %s — draining, not paging", ageSec, oldestQueuedProgressWindow)
 		return
 	}

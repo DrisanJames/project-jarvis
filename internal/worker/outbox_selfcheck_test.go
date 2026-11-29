@@ -802,3 +802,53 @@ func TestSelfCheck_OldestQueuedDrainingHeadDoesNotPage(t *testing.T) {
 	require.Empty(t, alerter.drain(), "draining head must not page")
 	require.NoError(t, mock.ExpectationsWereMet())
 }
+
+func runOldestBreachWith(t *testing.T, priorErrs int, progress func(sqlmock.Sqlmock)) ([]capturedSMS, *OutboxSelfCheck) {
+	t.Helper()
+	db, mock := newSelfCheckMockDB(t)
+	expectJanitorTx(mock, 0)
+	expectCheckTx(mock, reSubmitting, sqlmock.NewRows([]string{"count", "oldest"}).AddRow(int64(0), int64(0)))
+	expectCheckTx(mock, reDeadLetter, sqlmock.NewRows([]string{"c"}).AddRow(int64(0)))
+	expectCheckTx(mock, reBacklog, sqlmock.NewRows([]string{"c"}).AddRow(int64(0)))
+	expectCheckTx(mock, reOldest, sqlmock.NewRows([]string{"age"}).AddRow(int64(9431)))
+	progress(mock)
+	expectTailChecks(mock)
+
+	alerter := &capturingAlerter{}
+	sc := NewOutboxSelfCheck(db)
+	sc.SetAlerter(alerter, []string{"+15555550100"})
+	sc.oldestProgressErrs = priorErrs
+	sc.runOnce(context.Background())
+	require.NoError(t, mock.ExpectationsWereMet())
+	return alerter.drain(), sc
+}
+
+// TestSelfCheck_OldestQueuedProgressErrorSingleTickDoesNotPage — one probe
+// timeout while the head campaign drains is not a stuck head (11-29 12:25Z).
+func TestSelfCheck_OldestQueuedProgressErrorSingleTickDoesNotPage(t *testing.T) {
+	got, sc := runOldestBreachWith(t, 0, func(m sqlmock.Sqlmock) {
+		expectCheckTxErr(m, reOldestProgress)
+	})
+	require.Empty(t, got, "a single oldest-progress probe error must not page")
+	require.Equal(t, 1, sc.oldestProgressErrs)
+}
+
+// TestSelfCheck_OldestQueuedProgressErrorRepeatedPages — the 3rd consecutive
+// probe error pages (fail open, delayed).
+func TestSelfCheck_OldestQueuedProgressErrorRepeatedPages(t *testing.T) {
+	got, _ := runOldestBreachWith(t, backlogProgressErrPageAfter-1, func(m sqlmock.Sqlmock) {
+		expectCheckTxErr(m, reOldestProgress)
+	})
+	require.Len(t, got, 1, "oldest-progress probe error repeated on 3 ticks must page")
+	require.Contains(t, got[0].Body, "oldest queued row · *9431s* old")
+}
+
+// TestSelfCheck_OldestQueuedProgressSuccessResetsErrors — an answering probe
+// resets the counter.
+func TestSelfCheck_OldestQueuedProgressSuccessResetsErrors(t *testing.T) {
+	got, sc := runOldestBreachWith(t, 2, func(m sqlmock.Sqlmock) {
+		expectCheckTx(m, reOldestProgress, sqlmock.NewRows([]string{"exists"}).AddRow(true))
+	})
+	require.Empty(t, got)
+	require.Equal(t, 0, sc.oldestProgressErrs)
+}
