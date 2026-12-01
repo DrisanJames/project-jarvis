@@ -121,6 +121,9 @@ func (hc *HealthChecker) HandleHealth(w http.ResponseWriter, r *http.Request) {
 		"ses_engagement": CurrentSESEngagementStatus(),
 		// Audience finalizer per-domain subscriber-state cache (in-memory).
 		"sds_state_cache": CurrentSDSStateCacheStatus(),
+		// Per-send side-effect write-behind (in-memory). pending_sends growing or
+		// blocked_adds climbing = the flush cannot keep up with sending.
+		"send_effects": worker.CurrentSendEffectsStatus(),
 		// Send liveness (REQ-087). Published by the OutboxSelfCheck tick every
 		// 5 min; read lock-free here so /health stays a no-DB fast path. The
 		// SK-4 signature is unlanded_recipients > 0 with sent_last_15m == 0.

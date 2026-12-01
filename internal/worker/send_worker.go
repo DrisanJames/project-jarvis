@@ -71,6 +71,9 @@ type SendWorkerPool struct {
 	sentCounts *sendCountBatcher
 	// subReceived does the same for mailing_subscribers.total_emails_received.
 	subReceived *sendCountBatcher
+	// sendEffects is the write-behind for the per-send message_log / 'sent'
+	// event / domain-state / inbox-profile writes (send_effects_batcher.go).
+	sendEffects *sendEffectsBatcher
 
 	// Partner-dataset stamp resolution state (REQ-034). The per-claim-batch
 	// subscriber→partner_clean_queue lookup stays DORMANT until the
@@ -453,6 +456,7 @@ func NewSendWorkerPool(db *sql.DB, numWorkers int) *SendWorkerPool {
 		snapshotCache:     NewSnapshotCache(defaultSnapshotCacheSize),
 		sentCounts:        newSendCountBatcher(db),
 		subReceived:       newSubscriberReceivedBatcher(db),
+		sendEffects:       newSendEffectsBatcher(db),
 	}
 }
 
@@ -869,6 +873,9 @@ func (p *SendWorkerPool) Start() {
 	if p.subReceived != nil {
 		p.subReceived.Start()
 	}
+	if p.sendEffects != nil {
+		p.sendEffects.Start()
+	}
 
 	go p.heartbeatLoop()
 	go p.throughputLogLoop()
@@ -905,6 +912,9 @@ func (p *SendWorkerPool) Stop() {
 	}
 	if p.subReceived != nil {
 		p.subReceived.Stop()
+	}
+	if p.sendEffects != nil {
+		p.sendEffects.Stop()
 	}
 
 	// Deregister worker
@@ -2473,21 +2483,6 @@ func (p *SendWorkerPool) markSent(ctx context.Context, item QueueItem, messageID
 	// send must never fail because attribution DDL could not get its lock.
 	stampCols := p.datasetStampColumnsReady(ctx)
 
-	// Log message for webhook correlation
-	if stampCols {
-		p.db.ExecContext(ctx, `
-			INSERT INTO mailing_message_log (id, message_id, organization_id, campaign_id, subscriber_id, email, esp_type, partner_dataset_id, sent_at)
-			SELECT gen_random_uuid(), $1, camp.organization_id, $2, $3, $4, $5, $6::uuid, NOW()
-			FROM mailing_campaigns camp WHERE camp.id = $2
-		`, messageID, item.CampaignID, item.SubscriberID, item.Email, item.ESPType, partnerDatasetID)
-	} else {
-		p.db.ExecContext(ctx, `
-			INSERT INTO mailing_message_log (id, message_id, organization_id, campaign_id, subscriber_id, email, esp_type, sent_at)
-			SELECT gen_random_uuid(), $1, camp.organization_id, $2, $3, $4, $5, NOW()
-			FROM mailing_campaigns camp WHERE camp.id = $2
-		`, messageID, item.CampaignID, item.SubscriberID, item.Email, item.ESPType)
-	}
-
 	// Extract sending and recipient domains
 	sendingDomain := ""
 	if atIdx := strings.LastIndex(item.FromEmail, "@"); atIdx >= 0 {
@@ -2503,6 +2498,38 @@ func (p *SendWorkerPool) markSent(ctx context.Context, item QueueItem, messageID
 		metaJSON, _ := json.Marshal(map[string]string{"vmta": vmta})
 		meta = string(metaJSON)
 	}
+	// Hand the four side-effect writes to the write-behind; it returns the
+	// tables it took. Anything it did not take (kill switch, batcher not
+	// running) is written here per message exactly as before.
+	var pdUUID uuid.UUID
+	if partnerDatasetID != nil {
+		pdUUID = item.PartnerDatasetID
+	}
+	batched := p.sendEffects.Add(ctx, sendEffect{
+		logID: uuid.New(), trackID: uuid.New(),
+		messageID: messageID, campaignID: item.CampaignID, subscriberID: item.SubscriberID,
+		email: item.Email, espType: item.ESPType, partnerDatasetID: pdUUID,
+		sendingDomain: sendingDomain, recipientDomain: recipientDomain, meta: meta,
+		sentAt: time.Now().UTC().Truncate(time.Microsecond), stampCols: stampCols,
+	})
+
+	if batched&effLog == 0 {
+		// Log message for webhook correlation
+		if stampCols {
+			p.db.ExecContext(ctx, `
+				INSERT INTO mailing_message_log (id, message_id, organization_id, campaign_id, subscriber_id, email, esp_type, partner_dataset_id, sent_at)
+				SELECT gen_random_uuid(), $1, camp.organization_id, $2, $3, $4, $5, $6::uuid, NOW()
+				FROM mailing_campaigns camp WHERE camp.id = $2
+			`, messageID, item.CampaignID, item.SubscriberID, item.Email, item.ESPType, partnerDatasetID)
+		} else {
+			p.db.ExecContext(ctx, `
+				INSERT INTO mailing_message_log (id, message_id, organization_id, campaign_id, subscriber_id, email, esp_type, sent_at)
+				SELECT gen_random_uuid(), $1, camp.organization_id, $2, $3, $4, $5, NOW()
+				FROM mailing_campaigns camp WHERE camp.id = $2
+			`, messageID, item.CampaignID, item.SubscriberID, item.Email, item.ESPType)
+		}
+	}
+
 	// THIS IS THE CANONICAL `sent` WRITER (METRIC_CONTRACT.md §2.1, REQ-086).
 	// One row per message, at submission, for EVERY transport (the ESP switch
 	// above dispatches pmta/kumo/ses/sparkpost/mailgun/sendgrid all through
@@ -2525,14 +2552,18 @@ func (p *SendWorkerPool) markSent(ctx context.Context, item QueueItem, messageID
 		FROM mailing_campaigns camp WHERE camp.id = $1`
 		trackArgs = trackArgs[:5]
 	}
-	if _, trackErr := p.db.ExecContext(ctx, trackSQL, trackArgs...); trackErr != nil {
-		log.Printf("[send_worker] tracking event INSERT failed for campaign=%s sub=%s: %v", item.CampaignID, item.SubscriberID, trackErr)
+	if batched&effTrack == 0 {
+		if _, trackErr := p.db.ExecContext(ctx, trackSQL, trackArgs...); trackErr != nil {
+			log.Printf("[send_worker] tracking event INSERT failed for campaign=%s sub=%s: %v", item.CampaignID, item.SubscriberID, trackErr)
+		}
 	}
 
 	// Master List Migration P2 — shadow write to subscriber_domain_state.
 	// Additive: legacy list_id selection still owns reads; this mirrors
 	// the per-domain send state so P3 pilot can join against real data.
-	mailing.UpsertSDSSend(ctx, p.db, item.SubscriberID, sendingDomain)
+	if batched&effSDS == 0 {
+		mailing.UpsertSDSSend(ctx, p.db, item.SubscriberID, sendingDomain)
+	}
 
 	// Per-domain throughput accounting (SA-7). One in-memory map insert,
 	// no DB I/O. The successful submission is what we count — failures /
@@ -2542,7 +2573,7 @@ func (p *SendWorkerPool) markSent(ctx context.Context, item QueueItem, messageID
 	}
 
 	// Upsert inbox profile for this recipient
-	if recipientDomain != "" {
+	if recipientDomain != "" && batched&effInbox == 0 {
 		eHash := fmt.Sprintf("%x", sha256.Sum256([]byte(strings.ToLower(item.Email))))
 		p.db.ExecContext(ctx, `
 			INSERT INTO mailing_inbox_profiles (id, email_hash, email, domain, total_sends, last_send_at, first_seen_at, updated_at)
