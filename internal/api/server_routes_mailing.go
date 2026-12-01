@@ -1907,6 +1907,9 @@ func (s *Server) SetMailingDB(db *sql.DB) {
 			}
 			loadCancel()
 			globalHub.SetExecutor(executor, "/etc/pmta/suppressions")
+			// One task rebuilds the file, and only when the table changed
+			// (engine/global_suppression_filesync.go).
+			globalHub.SetFileSyncRedis(s.redisClient)
 			globalHub.StartFileSync(context.Background())
 			// Periodic hub-vs-DB reconcile: detects (and repairs) an
 			// in-memory set that diverged from mailing_global_suppressions,

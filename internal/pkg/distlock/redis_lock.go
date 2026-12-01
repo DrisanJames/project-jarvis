@@ -55,6 +55,24 @@ func (l *RedisLock) Release(ctx context.Context) error {
 	return err
 }
 
+// Refresh extends the TTL only if this instance still owns the lock and
+// reports whether it does. Unlike Extend it distinguishes "not the owner"
+// from success, which is what a leader lease needs: Acquire || Refresh.
+func (l *RedisLock) Refresh(ctx context.Context) (bool, error) {
+	script := redis.NewScript(`
+		if redis.call("get", KEYS[1]) == ARGV[1] then
+			return redis.call("pexpire", KEYS[1], ARGV[2])
+		else
+			return 0
+		end
+	`)
+	n, err := script.Run(ctx, l.client, []string{l.key}, l.value, l.ttl.Milliseconds()).Int()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
+}
+
 // Extend extends the lock TTL (for long-running operations).
 // Returns nil if successful, error if lock is no longer owned or Redis fails.
 func (l *RedisLock) Extend(ctx context.Context, ttl time.Duration) error {

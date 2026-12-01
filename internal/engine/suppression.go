@@ -165,10 +165,32 @@ func (ss *SuppressionStore) GetStats(ctx context.Context, isp ISP) (*Suppression
 	return ss.repo.Stats(ctx, ss.orgID, isp)
 }
 
+// ispSuppressionFilesEnabled reports whether the per-ISP suppression files
+// (<dir>/<isp>.txt) are maintained. DEFAULT OFF.
+//
+// Verified 2026-12-01: nothing reads these files. They are written to the
+// task's local disk only (never copied to a PMTA host, unlike
+// global_suppression.txt), SuppressionFilePathForISP has no callers, and
+// GeneratePoolConfigs — the only code that would reference them from a PMTA
+// config — has no callers either. Meanwhile the rebuild ran
+// `SELECT email FROM mailing_engine_suppressions WHERE organization_id=$1 AND
+// isp=$2 ORDER BY email` for every ISP, on every task, every 5 minutes
+// (pg_stat_statements: 1.02M calls, 1.84 s mean, 3.2 billion blocks read).
+// ISP-scoped suppression ENFORCEMENT is the in-memory set + the DB table and
+// is unaffected. ENGINE_ISP_SUPPRESSION_FILES=true restores the files.
+func ispSuppressionFilesEnabled() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("ENGINE_ISP_SUPPRESSION_FILES")), "true")
+}
+
 // StartFileSync begins the background goroutine that rebuilds ISP suppression
-// files from the database every 5 minutes.
+// files from the database every 5 minutes (only when
+// ENGINE_ISP_SUPPRESSION_FILES=true — see ispSuppressionFilesEnabled).
 func (ss *SuppressionStore) StartFileSync(ctx context.Context) {
 	if ss.suppressionDir == "" {
+		return
+	}
+	if !ispSuppressionFilesEnabled() {
+		log.Printf("[suppression] per-ISP suppression files OFF (unread; ENGINE_ISP_SUPPRESSION_FILES=true restores)")
 		return
 	}
 	os.MkdirAll(ss.suppressionDir, 0755)
@@ -231,7 +253,7 @@ func (ss *SuppressionStore) rebuildFile(isp ISP) error {
 }
 
 func (ss *SuppressionStore) appendToFile(isp ISP, email string) {
-	if ss.suppressionDir == "" {
+	if ss.suppressionDir == "" || !ispSuppressionFilesEnabled() {
 		return
 	}
 	filePath := filepath.Join(ss.suppressionDir, string(isp)+".txt")

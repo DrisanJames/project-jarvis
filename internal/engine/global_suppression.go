@@ -17,7 +17,9 @@ import (
 
 	"github.com/ignite/sparkpost-monitor/internal/eventbus"
 	"github.com/ignite/sparkpost-monitor/internal/pkg/dbscan"
+	"github.com/ignite/sparkpost-monitor/internal/pkg/distlock"
 	"github.com/lib/pq"
+	"github.com/redis/go-redis/v9"
 )
 
 // GlobalSuppressionHub is the single source of truth for all suppressed emails.
@@ -57,6 +59,13 @@ type GlobalSuppressionHub struct {
 	reconcile HubReconcileStatus
 
 	executor *Executor // Optional: if set, SCP files to PMTA after rebuild
+
+	// File-rebuild gating (global_suppression_filesync.go).
+	fileRedis     *redis.Client
+	fileLease     *distlock.RedisLock
+	fileBuilt     string    // change marker of the last file this process built
+	fileBuiltAt   time.Time // when this process last built
+	fileSkipCount int
 
 	subMu       sync.RWMutex
 	subscribers map[string]chan SuppressionEvent
@@ -808,17 +817,36 @@ func (h *GlobalSuppressionHub) StartFileSync(ctx context.Context) {
 	}()
 }
 
+// rebuildGlobalFile is the 5-minute tick. Unless the legacy switch is set it
+// first asks shouldRebuildGlobalFile (one task only, only when the table
+// changed) — see global_suppression_filesync.go.
 func (h *GlobalSuppressionHub) rebuildGlobalFile() {
 	if h.globalFilePath == "" {
 		return
 	}
 	ctx := context.Background()
-	rows, err := h.db.QueryContext(ctx,
-		`SELECT email FROM mailing_global_suppressions WHERE organization_id = $1 ORDER BY email`,
-		h.orgID)
+	if globalFileSyncLegacy() {
+		h.writeGlobalFile(ctx, `SELECT email FROM mailing_global_suppressions WHERE organization_id = $1 ORDER BY email`)
+		return
+	}
+	marker, build := h.shouldRebuildGlobalFile(ctx, time.Now())
+	if !build {
+		return
+	}
+	// No ORDER BY: the file is a flat one-address-per-line list whose only
+	// consumer is the copy to the PMTA host; nothing reads it in order.
+	if h.writeGlobalFile(ctx, `SELECT email FROM mailing_global_suppressions WHERE organization_id = $1`) {
+		h.recordGlobalFileBuilt(ctx, marker, time.Now())
+	}
+}
+
+// writeGlobalFile streams the table into the file and copies it to the PMTA
+// host. Returns true only when the whole result set was written.
+func (h *GlobalSuppressionHub) writeGlobalFile(ctx context.Context, query string) bool {
+	rows, err := h.db.QueryContext(ctx, query, h.orgID)
 	if err != nil {
 		log.Printf("[global-suppression] rebuild file error: %v", err)
-		return
+		return false
 	}
 	defer rows.Close()
 
@@ -826,7 +854,7 @@ func (h *GlobalSuppressionHub) rebuildGlobalFile() {
 	f, err := os.Create(tmpPath)
 	if err != nil {
 		log.Printf("[global-suppression] create tmp file error: %v", err)
-		return
+		return false
 	}
 
 	count := 0
@@ -840,10 +868,18 @@ func (h *GlobalSuppressionHub) rebuildGlobalFile() {
 	}
 	f.Close()
 
+	// A result set cut short (statement timeout, connection loss) must never
+	// replace the file: a truncated suppression list would be copied to PMTA.
+	if err := rows.Err(); err != nil {
+		os.Remove(tmpPath)
+		log.Printf("[global-suppression] rebuild aborted after %d rows, previous file kept: %v", count, err)
+		return false
+	}
+
 	if err := os.Rename(tmpPath, h.globalFilePath); err != nil {
 		os.Remove(tmpPath)
 		log.Printf("[global-suppression] rename error: %v", err)
-		return
+		return false
 	}
 	log.Printf("[global-suppression] rebuilt %s: %d emails", h.globalFilePath, count)
 
@@ -851,10 +887,12 @@ func (h *GlobalSuppressionHub) rebuildGlobalFile() {
 		remotePath := h.remoteDir + "/global_suppression.txt"
 		if err := h.executor.SCPFile(h.globalFilePath, remotePath); err != nil {
 			log.Printf("[global-suppression] SCP to PMTA failed: %v", err)
+			return false // not recorded as built → retried next tick
 		} else {
 			log.Printf("[global-suppression] synced %d emails to %s", count, remotePath)
 		}
 	}
+	return true
 }
 
 // Stop terminates background goroutines.
