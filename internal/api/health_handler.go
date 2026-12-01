@@ -125,6 +125,11 @@ func (hc *HealthChecker) HandleHealth(w http.ResponseWriter, r *http.Request) {
 		// checked_at == null means the first tick has not completed — read that
 		// as "not yet measured", never as healthy.
 		"send_liveness": worker.CurrentSendLiveness(),
+		// Partner batches whose S3 object landed but whose index row did not
+		// (deferred/<batch_id>.json markers; worker/partner_deferred_sweeper.go).
+		// pending > 0 = stranded batches; last_sweep_at == null = not yet
+		// measured on this task, never "healthy".
+		"partner_ingest_deferred": worker.CurrentDeferredBatchStatus(),
 		// Startup-migration outcome for THIS boot (REQ-092) — see
 		// migrations_health.go. failed > 0 means DDL this build assumes did
 		// not land; ran == false means this task lost the advisory lock to its

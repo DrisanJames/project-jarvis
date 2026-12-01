@@ -1682,6 +1682,7 @@ func main() {
 			// Each is a polled goroutine — see internal/worker/partner_*.go.
 			// They start AFTER server.GlobalHub has been wired by SetMailingDB.
 			var partnerSlicer *worker.PartnerSlicer
+			var partnerDeferredSweeper *worker.PartnerDeferredSweeper
 			var partnerValidator *worker.PartnerValidator
 			{
 				partnerS3 := server.GetPartnerIngestS3Client()
@@ -1719,6 +1720,17 @@ func main() {
 							Concurrency: slicerWorkers,
 						})
 						server.SetPartnerSlicer(partnerSlicer)
+
+						// Deferred-batch sweeper (audit 2026-12-01 defect 1): a batch
+						// whose S3 object landed but whose index row did not is
+						// recorded as deferred/<batch_id>.json by the doors; this
+						// indexes it (PARTNER_DEFERRED_SWEEP=on) or only counts and
+						// alerts (report, the default). Independent of the suppression
+						// hub — it writes batch rows, the slicer still does the slicing.
+						partnerDeferredSweeper = worker.NewPartnerDeferredSweeper(mailingDB,
+							worker.S3DeferredStore{Client: s3RawClient, Bucket: partnerS3.Bucket()},
+							notify.SlackChannelFromEnv("SLACK_PARTNER_INGEST_CHANNEL", "C0BC4HAEEBW"))
+						partnerDeferredSweeper.Start()
 						go func(ps *worker.PartnerSlicer) {
 							select {
 							case <-mailingRoutesReady:
@@ -1815,6 +1827,9 @@ func main() {
 				}
 				if partnerSlicer != nil {
 					partnerSlicer.Stop()
+				}
+				if partnerDeferredSweeper != nil {
+					partnerDeferredSweeper.Stop()
 				}
 				if partnerValidator != nil {
 					partnerValidator.Stop()

@@ -10,6 +10,8 @@ package api
 // S3 layout:
 //   partners/<partner_slug>/<dataset_slug>/<YYYY/MM/DD>/<batch_id>.ndjson.gz
 //   partners/<partner_slug>/<dataset_slug>/<YYYY/MM/DD>/<batch_id>.meta.json
+//   deferred/<batch_id>.json   — only while the batch's index row is missing
+//                                (dataingest/deferred.go)
 //
 // The .meta.json file is a small audit footprint that mirrors a row in
 // partner_inbound_batches — it survives even if the DB row is later
@@ -28,6 +30,8 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+
+	"github.com/ignite/sparkpost-monitor/internal/dataingest"
 )
 
 const (
@@ -146,6 +150,27 @@ func (pc *PartnerIngestS3Client) UploadBatchMeta(ctx context.Context, key string
 	})
 	if err != nil {
 		return fmt.Errorf("partner-ingest s3 PutObject meta %s: %w", key, err)
+	}
+	return nil
+}
+
+// UploadDeferredMarker writes deferred/<batch_id>.json — the durable record of
+// a batch whose S3 object landed but whose index row did not. The deferred
+// sweeper (worker.PartnerDeferredSweeper) turns it into the batch row.
+func (pc *PartnerIngestS3Client) UploadDeferredMarker(ctx context.Context, marker dataingest.DeferredBatch) error {
+	body, err := json.Marshal(marker)
+	if err != nil {
+		return fmt.Errorf("marshal deferred marker: %w", err)
+	}
+	key := dataingest.DeferredKey(marker.BatchID)
+	_, err = pc.client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:      aws.String(pc.bucket),
+		Key:         aws.String(key),
+		Body:        bytes.NewReader(body),
+		ContentType: aws.String("application/json"),
+	})
+	if err != nil {
+		return fmt.Errorf("partner-ingest s3 PutObject deferred marker %s: %w", key, err)
 	}
 	return nil
 }
