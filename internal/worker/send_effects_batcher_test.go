@@ -39,23 +39,21 @@ func effRow(sub uuid.UUID, email string) sendEffect {
 	}
 }
 
-func expectEffTx(mock sqlmock.Sqlmock) {
-	mock.ExpectBegin()
+func expectEffBatch(mock sqlmock.Sqlmock) {
 	mock.ExpectExec(reEffLog).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec(reEffTrack).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec(reEffSDS).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec(reEffInbox).WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectCommit()
 }
 
-// 100 sends → ONE transaction with four statements, not 400 autocommits.
-func TestSendEffects_HundredSendsOneTransaction(t *testing.T) {
+// 100 sends → four statements (one per table), not 400.
+func TestSendEffects_HundredSendsFourStatements(t *testing.T) {
 	b, mock := effTestBatcher(t)
 	for i := 0; i < 100; i++ {
 		got := b.Add(context.Background(), effRow(uuid.New(), uuid.NewString()+"@aol.com"))
-		require.Equal(t, effLog|effTrack|effSDS|effInbox, got)
+		require.Equal(t, effAll, got)
 	}
-	expectEffTx(mock)
+	expectEffBatch(mock)
 	require.True(t, b.flushOnce(context.Background()))
 	require.False(t, b.flushOnce(context.Background()), "nothing left")
 	assert.NoError(t, mock.ExpectationsWereMet())
@@ -71,7 +69,7 @@ func TestSendEffects_FoldsDuplicateKeysAndSorts(t *testing.T) {
 	subB := uuid.MustParse("bbbbbbbb-0000-0000-0000-000000000000")
 	rows := []sendEffect{effRow(subB, "b@aol.com"), effRow(subA, "A@aol.com"), effRow(subA, "a@aol.com")}
 	for i := range rows {
-		rows[i].tables = effLog | effTrack | effSDS | effInbox
+		rows[i].tables = effAll
 	}
 
 	_, sdsArgs := buildSDSSendUpsert(rows)
@@ -93,113 +91,84 @@ func TestSendEffects_FoldsDuplicateKeysAndSorts(t *testing.T) {
 	assert.Len(t, trArgs, 3*8)
 }
 
-// Flush failure: nothing is lost, the SAME rows (same ids) go again.
-func TestSendEffects_FailedFlushRetriesSameRows(t *testing.T) {
-	b, mock := effTestBatcher(t)
-	e := effRow(uuid.New(), "x@aol.com")
-	b.Add(context.Background(), e)
-
-	mock.ExpectBegin()
-	mock.ExpectExec(reEffLog).WillReturnError(errors.New("canceling statement due to statement timeout"))
-	mock.ExpectRollback()
-	require.False(t, b.flushOnce(context.Background()))
-	assert.Equal(t, 1, b.held, "still owed")
-	require.Len(t, b.retryQ, 1)
-	assert.Equal(t, e.logID, b.retryQ[0].rows[0].logID, "retry keeps the id minted at send time")
-
-	expectEffTx(mock)
-	require.True(t, b.flushOnce(context.Background()))
-	assert.Equal(t, 0, b.held)
-	assert.NoError(t, mock.ExpectationsWereMet())
-}
-
-// COMMIT errors (outcome unknown). The retry asks the database first; when the
-// batch is there it is NOT applied again — the +n counters stay single.
-func TestSendEffects_UnknownCommitIsNotAppliedTwice(t *testing.T) {
+// One table's batch fails → THAT table's rows are written with the
+// per-message statement right away, the other three tables are batched as
+// normal, and nothing is kept for retry.
+func TestSendEffects_FailedTableFallsBackPerMessage(t *testing.T) {
 	b, mock := effTestBatcher(t)
 	b.Add(context.Background(), effRow(uuid.New(), "x@aol.com"))
+	b.Add(context.Background(), effRow(uuid.New(), "y@aol.com"))
 
-	mock.ExpectBegin()
-	mock.ExpectExec(reEffLog).WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec(reEffTrack).WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec(reEffSDS).WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec(reEffInbox).WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectCommit().WillReturnError(errors.New("driver: bad connection"))
-	require.False(t, b.flushOnce(context.Background()))
+	mock.ExpectExec(reEffLog).WillReturnResult(sqlmock.NewResult(0, 2))
+	mock.ExpectExec(reEffTrack + ` .+FROM \(VALUES`).WillReturnError(errors.New("canceling statement due to statement timeout"))
+	// per-message 'sent' inserts — the legacy statement (gen_random_uuid, NOW())
+	mock.ExpectExec(reEffTrack + ` .+gen_random_uuid\(\), camp.organization_id, \$1, \$2, 'sent', NOW\(\)`).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(reEffTrack + ` .+gen_random_uuid\(\), camp.organization_id, \$1, \$2, 'sent', NOW\(\)`).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(reEffSDS).WillReturnResult(sqlmock.NewResult(0, 2))
+	mock.ExpectExec(reEffInbox).WillReturnResult(sqlmock.NewResult(0, 2))
 
-	mock.ExpectQuery(`SELECT EXISTS \(SELECT 1 FROM mailing_tracking_events WHERE id = \$1 AND event_at = \$2\)`).
-		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
-	require.True(t, b.flushOnce(context.Background()), "landed → done, no second apply")
-	assert.Equal(t, 0, b.held)
-	assert.NoError(t, mock.ExpectationsWereMet())
-}
-
-// ...and when the database says it did NOT land, the batch is applied.
-func TestSendEffects_UnknownCommitNotLandedIsReapplied(t *testing.T) {
-	b, mock := effTestBatcher(t)
-	b.Add(context.Background(), effRow(uuid.New(), "x@aol.com"))
-	b.pending = nil
-	batch := &sendEffectBatch{rows: []sendEffect{effRow(uuid.New(), "y@aol.com")}, commitUnknown: true}
-	batch.rows[0].tables = b.tables
-	b.retryQ = append(b.retryQ, batch)
-
-	mock.ExpectQuery(`SELECT EXISTS`).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
-	expectEffTx(mock)
 	require.True(t, b.flushOnce(context.Background()))
 	assert.NoError(t, mock.ExpectationsWereMet())
+	assert.Equal(t, 0, b.held, "batch dropped after the per-message write, no retry state")
+	st := &b.perTable[1]
+	assert.EqualValues(t, 1, st.batchFailed.Load())
+	assert.EqualValues(t, 2, st.fallbackRows.Load())
+	assert.EqualValues(t, 1, b.perTable[0].batchOK.Load())
+	assert.EqualValues(t, 0, b.perTable[2].fallbackRows.Load())
 }
 
-// Back-pressure: a full queue BLOCKS the sender; it never drops. Space freed
-// by a flush lets it through.
-func TestSendEffects_FullQueueBlocksNeverDrops(t *testing.T) {
+// The lead's acceptance test: the 'sent' table rejects EVERY row, forever.
+// Sends keep flowing at full speed (Add never waits) and the other three
+// tables keep landing as batches every flush.
+func TestSendEffects_PermanentSentFailureLeavesSendsAndOtherTablesUnaffected(t *testing.T) {
 	t.Setenv("SEND_EFFECTS_MAX_PENDING", "100")
+	t.Setenv("SEND_EFFECTS_FLUSH_ROWS", "50")
 	b, mock := effTestBatcher(t)
-	mock.MatchExpectationsInOrder(false)
-	for i := 0; i < 100; i++ {
-		b.Add(context.Background(), effRow(uuid.New(), uuid.NewString()+"@aol.com"))
+	partErr := errors.New(`no partition of relation "mailing_tracking_events" found for row`)
+	const flushes = 40
+	for f := 0; f < flushes; f++ {
+		start := time.Now()
+		for i := 0; i < 50; i++ {
+			require.Equal(t, effAll, b.Add(context.Background(), effRow(uuid.New(), uuid.NewString()+"@aol.com")),
+				"flush %d: the batcher must keep taking every table", f)
+		}
+		require.Less(t, time.Since(start), 50*time.Millisecond, "50 Adds must not wait")
+		mock.ExpectExec(reEffLog).WillReturnResult(sqlmock.NewResult(0, 50))
+		mock.ExpectExec(reEffTrack).WillReturnError(partErr)
+		for i := 0; i < 50; i++ {
+			mock.ExpectExec(reEffTrack).WillReturnError(partErr) // legacy: logged, dropped
+		}
+		mock.ExpectExec(reEffSDS).WillReturnResult(sqlmock.NewResult(0, 50))
+		mock.ExpectExec(reEffInbox).WillReturnResult(sqlmock.NewResult(0, 50))
+		require.True(t, b.flushOnce(context.Background()))
+		require.Equal(t, 0, b.held, "flush %d left rows behind", f)
 	}
-	done := make(chan struct{})
-	go func() {
-		b.Add(context.Background(), effRow(uuid.New(), "late@aol.com"))
-		close(done)
-	}()
-	select {
-	case <-done:
-		t.Fatal("Add returned while the queue was full")
-	case <-time.After(150 * time.Millisecond):
+	assert.NoError(t, mock.ExpectationsWereMet())
+	assert.EqualValues(t, 0, b.blockedAdds.Load(), "no send was ever turned away or held")
+	for _, i := range []int{0, 2, 3} {
+		assert.EqualValues(t, flushes, b.perTable[i].batchOK.Load(), "table %s", effTables[i].name)
+		assert.EqualValues(t, 0, b.perTable[i].batchFailed.Load(), "table %s", effTables[i].name)
 	}
-	assert.EqualValues(t, 1, b.blockedAdds.Load())
-
-	expectEffTx(mock)
-	require.True(t, b.flushOnce(context.Background()))
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Add still blocked after a flush freed space")
-	}
-	b.mu.Lock()
-	assert.Equal(t, 1, b.held, "the late row is queued, not dropped")
-	b.mu.Unlock()
+	assert.EqualValues(t, flushes, b.perTable[1].batchFailed.Load())
+	assert.EqualValues(t, flushes*50, b.perTable[1].fallbackRows.Load())
 }
 
-// A row the database refuses is isolated by halving; the rest of its batch
-// is written.
-func TestSendEffects_PoisonRowIsIsolated(t *testing.T) {
-	b, mock := effTestBatcher(t)
-	b.Add(context.Background(), effRow(uuid.New(), "ok@aol.com"))
-	b.Add(context.Background(), effRow(uuid.New(), "bad@aol.com"))
-	for i := 0; i < 3; i++ {
-		mock.ExpectBegin()
-		mock.ExpectExec(reEffLog).WillReturnError(errors.New("invalid input syntax"))
-		mock.ExpectRollback()
-		require.False(t, b.flushOnce(context.Background()))
+// Buffer at its cap: Add returns immediately with nothing taken, so the
+// caller writes per message inline. Negative control: below the cap it takes.
+func TestSendEffects_FullBufferNeverWaits(t *testing.T) {
+	t.Setenv("SEND_EFFECTS_MAX_PENDING", "100")
+	b, _ := effTestBatcher(t)
+	for i := 0; i < 100; i++ {
+		require.Equal(t, effAll, b.Add(context.Background(), effRow(uuid.New(), uuid.NewString()+"@aol.com")))
 	}
-	require.Len(t, b.retryQ, 2, "split in two")
-	assert.Len(t, b.retryQ[0].rows, 1)
-	expectEffTx(mock) // first half lands
-	require.True(t, b.flushOnce(context.Background()))
-	assert.Equal(t, 1, b.held)
-	assert.NoError(t, mock.ExpectationsWereMet())
+	start := time.Now()
+	got := b.Add(context.Background(), effRow(uuid.New(), "late@aol.com"))
+	assert.Less(t, time.Since(start), 5*time.Millisecond)
+	assert.Equal(t, uint8(0), got, "full → caller writes per message")
+	assert.EqualValues(t, 1, b.blockedAdds.Load())
+	b.mu.Lock()
+	assert.Equal(t, 100, b.held, "the late row is the caller's, not queued")
+	b.mu.Unlock()
 }
 
 // Stop drains what is queued.
@@ -211,7 +180,7 @@ func TestSendEffects_StopDrains(t *testing.T) {
 	b := newSendEffectsBatcher(db)
 	b.Start()
 	b.Add(context.Background(), effRow(uuid.New(), "x@aol.com"))
-	expectEffTx(mock)
+	expectEffBatch(mock)
 	b.Stop()
 	assert.NoError(t, mock.ExpectationsWereMet())
 	assert.Equal(t, uint8(0), b.Add(context.Background(), effRow(uuid.New(), "after@aol.com")), "after stop the caller writes per message")
@@ -229,8 +198,18 @@ func TestSendEffects_KillSwitches(t *testing.T) {
 	t.Run("master switch", func(t *testing.T) {
 		t.Setenv("SEND_EFFECTS_BATCH_DISABLED", "true")
 		b := newSendEffectsBatcher(db)
-		b.started.Store(true)
-		assert.Equal(t, uint8(0), b.Add(context.Background(), effRow(uuid.New(), "x@aol.com")))
+		b.Start()
+		assert.False(t, b.launched.Load(), "kill switch: no flusher goroutine")
+		assert.False(t, b.started.Load())
+		assert.Equal(t, uint8(0), b.Add(context.Background(), effRow(uuid.New(), "x@aol.com")), "every table per message")
+		done := make(chan struct{})
+		go func() { b.Stop(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("Stop waited on a batcher that never started")
+		}
+		assert.Equal(t, 0, b.held)
 	})
 	t.Run("one table off", func(t *testing.T) {
 		t.Setenv("SEND_EFFECTS_BATCH_SDS", "false")
@@ -256,6 +235,7 @@ func TestSendEffects_SDSRulesMatchPerMessageStatement(t *testing.T) {
 		"WHEN mailing_subscriber_domain_state.state IN ('engaged','suppressed') THEN mailing_subscriber_domain_state.state",
 		"(mailing_subscriber_domain_state.total_sent + EXCLUDED.total_sent) >= 4",
 		"'warming', v.at, 'probe'",
+		"last_mailed_at = NOW()",
 	} {
 		assert.True(t, strings.Contains(q, want), "missing: %s", want)
 	}
