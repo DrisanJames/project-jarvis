@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/ignite/sparkpost-monitor/internal/pkg/isp"
@@ -116,12 +118,13 @@ func (w *ISPBackfillWorker) RunOnce(ctx context.Context) error {
 	totalUpdated := 0
 	passStart := time.Now()
 	batches := 0
+	useIndex := w.missingISPIndexReady(ctx)
 	for {
 		if ctx.Err() != nil {
 			log.Printf("[ISPBackfill] pass cancelled after %d batches / %d rows", batches, totalUpdated)
 			return ctx.Err()
 		}
-		n, err := w.runBatch(ctx)
+		n, err := w.runBatch(ctx, useIndex)
 		if err != nil {
 			return fmt.Errorf("isp backfill batch %d: %w", batches, err)
 		}
@@ -138,28 +141,55 @@ func (w *ISPBackfillWorker) RunOnce(ctx context.Context) error {
 	return nil
 }
 
-// runBatch classifies up to ispBackfillBatchSize subscribers whose isp
-// column is empty or NULL. Returns the number of rows affected so the
-// caller knows whether another batch is needed.
+// ispMissingIndexName is the partial index over unclassified rows
+// (concurrentIndexSpecs in cmd/server/main.go):
 //
-// The UPDATE uses a CTE that selects a bounded set of IDs first, then
-// updates only those rows. This keeps the row lock count bounded and lets
-// concurrent writes to other mailing_subscribers rows proceed without
-// waiting on the backfill.
-func (w *ISPBackfillWorker) runBatch(parentCtx context.Context) (int, error) {
-	ctx, cancel := context.WithTimeout(parentCtx, ispBackfillBatchTimeout)
+//	CREATE INDEX ... ON mailing_subscribers (id) WHERE isp IS NULL OR isp = ''
+//
+// Why: the batch below ends every pass with a statement that finds fewer than
+// a full batch — and to prove that, it had to read the whole table. One full
+// sequential scan of mailing_subscribers (26M rows) per hour per task at best
+// (pg_stat_statements 2026-12-01: 1,644 calls, 114.6 s mean, 1.13 billion
+// blocks read). The index holds only the unclassified rows, so the same
+// statement reads a handful of pages when there is nothing to do.
+const ispMissingIndexName = "idx_subscribers_isp_missing"
+
+// missingISPIndexReady reports whether the partial index exists and is valid.
+// The index is built by the calm-window CONCURRENTLY builder, possibly days
+// after this binary ships, so the indexed query shape is used only once the
+// index is really there. Any error = not ready (legacy shape).
+// Kill switch: ISP_BACKFILL_USE_PARTIAL_INDEX=false.
+func (w *ISPBackfillWorker) missingISPIndexReady(ctx context.Context) bool {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("ISP_BACKFILL_USE_PARTIAL_INDEX")), "false") {
+		return false
+	}
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	var ready bool
+	err := w.db.QueryRowContext(cctx, `
+		SELECT COALESCE((
+			SELECT i.indisvalid AND i.indisready
+			FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+			WHERE c.relname = $1
+			LIMIT 1), false)`, ispMissingIndexName).Scan(&ready)
+	return err == nil && ready
+}
 
-	// isp.SQLCaseFromEmail("email") emits the canonical CASE expression
-	// keyed on the mailing_subscribers.email column. It is trusted SQL
-	// generated from the Go classifier — never user input.
-	caseExpr := isp.SQLCaseFromEmail("email")
-
-	query := fmt.Sprintf(`
+// ispBackfillBatchSQL returns the batch statement. With the partial index
+// ready the candidate CTE is ordered by id — the index's own order — which
+// makes the index the only cheap way to produce the first rows, so the planner
+// reads it instead of scanning the heap. Without the index that ORDER BY would
+// force a full scan plus sort on every batch, hence the two shapes.
+func ispBackfillBatchSQL(caseExpr string, useIndex bool) string {
+	order := ""
+	if useIndex {
+		order = "ORDER BY id\n\t\t\t"
+	}
+	return fmt.Sprintf(`
 		WITH batch AS (
 			SELECT id FROM mailing_subscribers
 			WHERE isp IS NULL OR isp = ''
-			LIMIT %d
+			%sLIMIT %d
 			FOR UPDATE SKIP LOCKED
 		)
 		UPDATE mailing_subscribers s
@@ -168,7 +198,27 @@ func (w *ISPBackfillWorker) runBatch(parentCtx context.Context) (int, error) {
 		FROM batch
 		WHERE s.id = batch.id
 		  AND (s.isp IS NULL OR s.isp = '')
-	`, ispBackfillBatchSize, caseExpr)
+	`, order, ispBackfillBatchSize, caseExpr)
+}
+
+// runBatch classifies up to ispBackfillBatchSize subscribers whose isp
+// column is empty or NULL. Returns the number of rows affected so the
+// caller knows whether another batch is needed.
+//
+// The UPDATE uses a CTE that selects a bounded set of IDs first, then
+// updates only those rows. This keeps the row lock count bounded and lets
+// concurrent writes to other mailing_subscribers rows proceed without
+// waiting on the backfill.
+func (w *ISPBackfillWorker) runBatch(parentCtx context.Context, useIndex bool) (int, error) {
+	ctx, cancel := context.WithTimeout(parentCtx, ispBackfillBatchTimeout)
+	defer cancel()
+
+	// isp.SQLCaseFromEmail("email") emits the canonical CASE expression
+	// keyed on the mailing_subscribers.email column. It is trusted SQL
+	// generated from the Go classifier — never user input.
+	caseExpr := isp.SQLCaseFromEmail("email")
+
+	query := ispBackfillBatchSQL(caseExpr, useIndex)
 
 	// Pin a dedicated connection so the statement_timeout override lives
 	// only for this UPDATE. The platform-wide default (typically 30s for

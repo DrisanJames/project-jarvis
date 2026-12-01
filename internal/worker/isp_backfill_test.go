@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
@@ -76,7 +77,7 @@ func TestISPBackfill_BatchQueryShape(t *testing.T) {
 		WillReturnResult(sqlmock.NewResult(0, 0))
 
 	w := NewISPBackfillWorker(db)
-	_, err = w.runBatch(context.Background())
+	_, err = w.runBatch(context.Background(), false)
 	assert.NoError(t, err)
 	assert.NoError(t, mock.ExpectationsWereMet())
 }
@@ -104,7 +105,7 @@ func TestISPBackfill_RunOnce_StopsOnContextCancel(t *testing.T) {
 	// Cancel immediately after first batch by wrapping in a goroutine —
 	// but simplest: run one batch manually, then cancel, then call RunOnce
 	// which should see ctx.Err() and return before issuing a new batch.
-	_, err = w.runBatch(ctx)
+	_, err = w.runBatch(ctx, false)
 	require.NoError(t, err)
 	cancel()
 
@@ -139,3 +140,58 @@ func TestISPBackfill_RunOnce_PropagatesBatchError(t *testing.T) {
 type assertableError struct{}
 
 func (assertableError) Error() string { return "simulated db failure" }
+
+const reISPIndexReady = `FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid`
+
+// Index present and valid → the pass uses the ordered (index-driven) batch.
+func TestISPBackfill_UsesOrderedBatchWhenIndexReady(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	t.Setenv("ISP_BACKFILL_USE_PARTIAL_INDEX", "")
+
+	mock.ExpectQuery(reISPIndexReady).WithArgs("idx_subscribers_isp_missing").
+		WillReturnRows(sqlmock.NewRows([]string{"ready"}).AddRow(true))
+	mock.ExpectExec(`SET statement_timeout`).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec(`(?s)WHERE isp IS NULL OR isp = ''\s+ORDER BY id\s+LIMIT 10000\s+FOR UPDATE SKIP LOCKED`).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+
+	require.NoError(t, NewISPBackfillWorker(db).RunOnce(context.Background()))
+	assert.NoError(t, mock.ExpectationsWereMet())
+}
+
+// Negative paths: index missing/invalid, catalog error, or kill switch → the
+// original statement, with NO ORDER BY (which without the index would force a
+// full scan + sort on every batch).
+func TestISPBackfill_LegacyBatchWhenIndexNotReady(t *testing.T) {
+	legacy := `(?s)WHERE isp IS NULL OR isp = ''\s+LIMIT 10000\s+FOR UPDATE SKIP LOCKED`
+	cases := []struct {
+		name  string
+		env   string
+		setup func(m sqlmock.Sqlmock)
+	}{
+		{"index absent", "", func(m sqlmock.Sqlmock) {
+			m.ExpectQuery(reISPIndexReady).WillReturnRows(sqlmock.NewRows([]string{"ready"}).AddRow(false))
+		}},
+		{"catalog error", "", func(m sqlmock.Sqlmock) {
+			m.ExpectQuery(reISPIndexReady).WillReturnError(assert.AnError)
+		}},
+		{"kill switch", "false", func(m sqlmock.Sqlmock) {}}, // no catalog read at all
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+			t.Setenv("ISP_BACKFILL_USE_PARTIAL_INDEX", tc.env)
+			tc.setup(mock)
+			mock.ExpectExec(`SET statement_timeout`).WillReturnResult(sqlmock.NewResult(0, 0))
+			mock.ExpectExec(legacy).WillReturnResult(sqlmock.NewResult(0, 0))
+			require.NoError(t, NewISPBackfillWorker(db).RunOnce(context.Background()))
+			assert.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+	if q := ispBackfillBatchSQL("x", false); strings.Contains(q, "ORDER BY") {
+		t.Fatalf("legacy shape must not sort:\n%s", q)
+	}
+}

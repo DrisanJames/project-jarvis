@@ -2919,6 +2919,13 @@ var concurrentIndexSpecs = []struct {
 	// the small set of unsubscribed rows).
 	{"idx_subscribers_org_created", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_subscribers_org_created ON mailing_subscribers (organization_id, created_at)`},
 	{"idx_subscribers_churn_updated", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_subscribers_churn_updated ON mailing_subscribers (organization_id, updated_at) WHERE status IN ('bounced','complained','blacklisted','unsubscribed')`},
+	// ISP backfill (worker/isp_backfill.go): the hourly pass proves "no
+	// unclassified rows left" by scanning all of mailing_subscribers (114 s
+	// mean, 1.13B blocks read in pg_stat_statements on 2026-12-01). This index
+	// holds only rows with no ISP yet — a few thousand between imports — so
+	// the same statement reads a handful of pages. The worker switches to the
+	// indexed query shape only after it sees this index valid.
+	{"idx_subscribers_isp_missing", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_subscribers_isp_missing ON mailing_subscribers (id) WHERE isp IS NULL OR isp = ''`},
 	// Dashboard Audience Growth "Activated" pool (2026-07-02): early-funnel
 	// subscribers mailed ≤4 times who have opened or clicked. Partial index over
 	// just that ~19k subset so the count is an index scan, not a 13M seq scan.
