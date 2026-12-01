@@ -48,7 +48,35 @@ type Consumer struct {
 	// for the life of the process.
 	wiringMu        sync.RWMutex
 	brandSuppressor BrandSuppressor
-	done            chan struct{}
+	// engagementSink, when wired and accepting, takes the per-event campaign
+	// and subscriber counter writes (open_count / click_count / total_opens /
+	// total_clicks / last_*_at / engagement_score) off this consumer and folds
+	// them into the API's periodic multi-row flush. nil or a false return =
+	// the legacy synchronous statements run, unchanged.
+	engagementSink EngagementSink
+	done           chan struct{}
+}
+
+// EngagementSink folds one open/click's counter increments into a batched
+// writer. A false return means "not accepted" (batcher absent or switched
+// off) and the caller must run the synchronous statements itself.
+// Satisfied by api.TrackingEngagementSink.
+type EngagementSink interface {
+	FoldOpen(campaignID, subscriberID uuid.UUID, at time.Time) bool
+	FoldClick(campaignID, subscriberID uuid.UUID, at time.Time) bool
+}
+
+// SetEngagementSink wires the batched counter writer. Safe before or after Start.
+func (c *Consumer) SetEngagementSink(s EngagementSink) {
+	c.wiringMu.Lock()
+	c.engagementSink = s
+	c.wiringMu.Unlock()
+}
+
+func (c *Consumer) getEngagementSink() EngagementSink {
+	c.wiringMu.RLock()
+	defer c.wiringMu.RUnlock()
+	return c.engagementSink
 }
 
 func NewConsumer(sqsClient *sqs.Client, queueURL string, db *sql.DB) *Consumer {
@@ -357,8 +385,17 @@ func (c *Consumer) processOpen(ctx context.Context, evt TrackingEvent) error {
 	}
 
 	if !isMachineOpen {
-		c.db.ExecContext(ctx, `UPDATE mailing_campaigns SET open_count = open_count + 1 WHERE id = $1`, campaignID)
-		c.db.ExecContext(ctx, `UPDATE mailing_subscribers SET total_opens = total_opens + 1, last_open_at = NOW(), updated_at = NOW() WHERE id = $1`, subscriberID)
+		// Counters: batched when the sink accepts (one multi-row UPDATE per
+		// flush, engagement_score recomputed inline), else the legacy
+		// per-event statements.
+		folded := false
+		if sink := c.getEngagementSink(); sink != nil {
+			folded = sink.FoldOpen(campaignID, subscriberID, time.Now().UTC())
+		}
+		if !folded {
+			c.db.ExecContext(ctx, `UPDATE mailing_campaigns SET open_count = open_count + 1 WHERE id = $1`, campaignID)
+			c.db.ExecContext(ctx, `UPDATE mailing_subscribers SET total_opens = total_opens + 1, last_open_at = NOW(), updated_at = NOW() WHERE id = $1`, subscriberID)
+		}
 		// Inbox-profile counter goes through the email_hash UNIQUE key, matching
 		// every other writer of this table (pixel handler, send_worker, ingest,
 		// campaign_builder_send_sync, mailing_lists_handlers). The previous
@@ -380,7 +417,9 @@ func (c *Consumer) processOpen(ctx context.Context, evt TrackingEvent) error {
 		} else {
 			log.Printf("PROCESSED OPEN: empty subscriber email, skipping inbox_profile upsert campaign=%s subscriber=%s", campaignID, subscriberID)
 		}
-		c.updateEngagementScore(ctx, subscriberID)
+		if !folded {
+			c.updateEngagementScore(ctx, subscriberID)
+		}
 		log.Printf("PROCESSED OPEN: campaign=%s subscriber=%s email=%s mpp=false", campaignID, subscriberID, email)
 	} else {
 		log.Printf("PROCESSED OPEN (MPP skipped aggregates): campaign=%s subscriber=%s email=%s", campaignID, subscriberID, email)
@@ -495,8 +534,15 @@ func (c *Consumer) processClick(ctx context.Context, evt TrackingEvent) error {
 		return nil
 	}
 
-	c.db.ExecContext(ctx, `UPDATE mailing_campaigns SET click_count = click_count + 1 WHERE id = $1`, campaignID)
-	c.db.ExecContext(ctx, `UPDATE mailing_subscribers SET total_clicks = total_clicks + 1, last_click_at = NOW(), updated_at = NOW() WHERE id = $1`, subscriberID)
+	// Counters: batched when the sink accepts — see processOpen.
+	folded := false
+	if sink := c.getEngagementSink(); sink != nil {
+		folded = sink.FoldClick(campaignID, subscriberID, time.Now().UTC())
+	}
+	if !folded {
+		c.db.ExecContext(ctx, `UPDATE mailing_campaigns SET click_count = click_count + 1 WHERE id = $1`, campaignID)
+		c.db.ExecContext(ctx, `UPDATE mailing_subscribers SET total_clicks = total_clicks + 1, last_click_at = NOW(), updated_at = NOW() WHERE id = $1`, subscriberID)
+	}
 	// Inbox-profile counter via email_hash UNIQUE key — matches every other
 	// writer of this table. See processOpen for the full rationale.
 	if email != "" {
@@ -514,7 +560,9 @@ func (c *Consumer) processClick(ctx context.Context, evt TrackingEvent) error {
 	} else {
 		log.Printf("PROCESSED CLICK: empty subscriber email, skipping inbox_profile upsert campaign=%s subscriber=%s", campaignID, subscriberID)
 	}
-	c.updateEngagementScore(ctx, subscriberID)
+	if !folded {
+		c.updateEngagementScore(ctx, subscriberID)
+	}
 
 	// Per-domain engagement state (SA-1). Every click is treated as engagement
 	// signal regardless of the is_machine_click verdict — the verdict is

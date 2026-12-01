@@ -69,6 +69,8 @@ type SendWorkerPool struct {
 	// sentCounts folds per-message mailing_campaigns.sent_count increments
 	// into one periodic multi-row UPDATE (send_count_batcher.go).
 	sentCounts *sendCountBatcher
+	// subReceived does the same for mailing_subscribers.total_emails_received.
+	subReceived *sendCountBatcher
 
 	// Partner-dataset stamp resolution state (REQ-034). The per-claim-batch
 	// subscriber→partner_clean_queue lookup stays DORMANT until the
@@ -450,6 +452,7 @@ func NewSendWorkerPool(db *sql.DB, numWorkers int) *SendWorkerPool {
 		throughputTracker: NewDomainThroughputTracker(60 * time.Second),
 		snapshotCache:     NewSnapshotCache(defaultSnapshotCacheSize),
 		sentCounts:        newSendCountBatcher(db),
+		subReceived:       newSubscriberReceivedBatcher(db),
 	}
 }
 
@@ -863,6 +866,9 @@ func (p *SendWorkerPool) Start() {
 	if p.sentCounts != nil {
 		p.sentCounts.Start()
 	}
+	if p.subReceived != nil {
+		p.subReceived.Start()
+	}
 
 	go p.heartbeatLoop()
 	go p.throughputLogLoop()
@@ -896,6 +902,9 @@ func (p *SendWorkerPool) Stop() {
 	p.wg.Wait()
 	if p.sentCounts != nil {
 		p.sentCounts.Stop()
+	}
+	if p.subReceived != nil {
+		p.subReceived.Stop()
 	}
 
 	// Deregister worker
@@ -2319,7 +2328,11 @@ func (p *SendWorkerPool) processItem(item QueueItem) error {
 	} else {
 		p.db.ExecContext(ctx, `UPDATE mailing_campaigns SET sent_count = COALESCE(sent_count, 0) + 1, updated_at = NOW() WHERE id = $1`, item.CampaignID)
 	}
-	p.db.ExecContext(ctx, `UPDATE mailing_subscribers SET total_emails_received = COALESCE(total_emails_received, 0) + 1, updated_at = NOW() WHERE id = $1`, item.SubscriberID)
+	if p.subReceived != nil {
+		p.subReceived.Add(ctx, item.SubscriberID.String())
+	} else {
+		p.db.ExecContext(ctx, `UPDATE mailing_subscribers SET total_emails_received = COALESCE(total_emails_received, 0) + 1, updated_at = NOW() WHERE id = $1`, item.SubscriberID)
+	}
 
 	return nil
 }

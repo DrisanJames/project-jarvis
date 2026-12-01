@@ -39,10 +39,27 @@ import (
 // per-message UPDATE without a code change. SEND_COUNT_FLUSH_MS sets the
 // interval (default 2000, clamped 200..30000).
 
+//
+// The same batcher also carries the per-send subscriber counter
+// (newSubscriberReceivedBatcher): UPDATE mailing_subscribers SET
+// total_emails_received = ... ran once per accepted message as its own
+// autocommit transaction (one WAL flush each). Subscriber ids rarely repeat
+// inside one interval, so the saving there is statements/commits, not folds.
+// Kill switch SUBSCRIBER_RECEIVED_BATCH_DISABLED=true; interval
+// SUBSCRIBER_RECEIVED_FLUSH_MS.
+
 type sendCountBatcher struct {
 	db       *sql.DB
 	disabled bool
 	interval time.Duration
+
+	// label names the batcher in logs. syncSQL is the legacy per-message
+	// statement (kill-switch path, $1 = id). flushHead/flushTail wrap the
+	// VALUES list of the multi-row flush, which is aliased v(id, n).
+	label     string
+	syncSQL   string
+	flushHead string
+	flushTail string
 
 	mu      sync.Mutex
 	pending map[string]int64
@@ -54,16 +71,52 @@ type sendCountBatcher struct {
 
 const sendCountFlushChunk = 500
 
+// counterBatcherMaxPending caps the rows kept for retry after failed flushes.
+var counterBatcherMaxPending = 500000
+
 func newSendCountBatcher(db *sql.DB) *sendCountBatcher {
+	return newCounterBatcher(db, "SendCountBatcher", "SEND_COUNT_BATCH_DISABLED", "SEND_COUNT_FLUSH_MS",
+		`UPDATE mailing_campaigns SET sent_count = COALESCE(sent_count, 0) + 1, updated_at = NOW() WHERE id = $1`,
+		`
+		UPDATE mailing_campaigns c SET
+			sent_count = COALESCE(c.sent_count, 0) + v.n,
+			updated_at = NOW()
+		FROM (VALUES `, `) AS v(id, n)
+		WHERE c.id = v.id`)
+}
+
+// newSubscriberReceivedBatcher batches mailing_subscribers.total_emails_received.
+//
+// The batched statement does NOT bump updated_at. Verified 2026-12-01: no
+// reader depends on a send moving mailing_subscribers.updated_at — its only
+// consumers are the churn rollup (audience_growth_rollup.go, terminal statuses
+// only, where a send-time bump would mis-date the churn day) and
+// IntelligenceBuilder, which is not started at boot. The kill-switch path keeps
+// the legacy statement byte-for-byte.
+func newSubscriberReceivedBatcher(db *sql.DB) *sendCountBatcher {
+	return newCounterBatcher(db, "SubscriberReceivedBatcher", "SUBSCRIBER_RECEIVED_BATCH_DISABLED", "SUBSCRIBER_RECEIVED_FLUSH_MS",
+		`UPDATE mailing_subscribers SET total_emails_received = COALESCE(total_emails_received, 0) + 1, updated_at = NOW() WHERE id = $1`,
+		`
+		UPDATE mailing_subscribers s SET
+			total_emails_received = COALESCE(s.total_emails_received, 0) + v.n
+		FROM (VALUES `, `) AS v(id, n)
+		WHERE s.id = v.id`)
+}
+
+func newCounterBatcher(db *sql.DB, label, disableEnv, intervalEnv, syncSQL, flushHead, flushTail string) *sendCountBatcher {
 	b := &sendCountBatcher{
-		db:       db,
-		disabled: strings.EqualFold(strings.TrimSpace(os.Getenv("SEND_COUNT_BATCH_DISABLED")), "true"),
-		interval: 2 * time.Second,
-		pending:  make(map[string]int64),
-		stopCh:   make(chan struct{}),
-		doneCh:   make(chan struct{}),
+		db:        db,
+		disabled:  strings.EqualFold(strings.TrimSpace(os.Getenv(disableEnv)), "true"),
+		interval:  2 * time.Second,
+		label:     label,
+		syncSQL:   syncSQL,
+		flushHead: flushHead,
+		flushTail: flushTail,
+		pending:   make(map[string]int64),
+		stopCh:    make(chan struct{}),
+		doneCh:    make(chan struct{}),
 	}
-	if raw := strings.TrimSpace(os.Getenv("SEND_COUNT_FLUSH_MS")); raw != "" {
+	if raw := strings.TrimSpace(os.Getenv(intervalEnv)); raw != "" {
 		if ms, err := strconv.Atoi(raw); err == nil {
 			if ms < 200 {
 				ms = 200
@@ -77,14 +130,14 @@ func newSendCountBatcher(db *sql.DB) *sendCountBatcher {
 	return b
 }
 
-// Add records one sent message for campaignID. In disabled mode it runs the
-// legacy synchronous UPDATE.
+// Add records one sent message for the row id (campaign or subscriber). In
+// disabled mode it runs the legacy synchronous UPDATE.
 func (b *sendCountBatcher) Add(ctx context.Context, campaignID string) {
-	if campaignID == "" {
+	if campaignID == "" || campaignID == "00000000-0000-0000-0000-000000000000" {
 		return
 	}
 	if b.disabled {
-		b.db.ExecContext(ctx, `UPDATE mailing_campaigns SET sent_count = COALESCE(sent_count, 0) + 1, updated_at = NOW() WHERE id = $1`, campaignID)
+		b.db.ExecContext(ctx, b.syncSQL, campaignID)
 		return
 	}
 	b.mu.Lock()
@@ -116,7 +169,7 @@ func (b *sendCountBatcher) Stop() {
 	select {
 	case <-b.doneCh:
 	case <-time.After(30 * time.Second):
-		log.Printf("[SendCountBatcher] stop timed out waiting for final flush")
+		log.Printf("[%s] stop timed out waiting for final flush", b.label)
 	}
 }
 
@@ -147,8 +200,20 @@ func (b *sendCountBatcher) Flush(ctx context.Context) {
 		}
 		chunk := ids[start:end]
 		if err := b.flushChunk(ctx, chunk, snap); err != nil {
-			log.Printf("[SendCountBatcher] flush of %d campaigns failed, retrying next tick: %v", len(ids)-start, err)
+			log.Printf("[%s] flush of %d rows failed, retrying next tick: %v", b.label, len(ids)-start, err)
 			b.mu.Lock()
+			// Bound the retry set: with the database down for a long time the
+			// subscriber batcher would otherwise grow by one entry per send.
+			// The counters are rollups (mailing_message_log is the record).
+			if len(b.pending)+len(ids)-start > counterBatcherMaxPending {
+				var lost int64
+				for _, id := range ids[start:] {
+					lost += snap[id]
+				}
+				b.mu.Unlock()
+				log.Printf("[%s] retry set over %d rows; dropped %d increments", b.label, counterBatcherMaxPending, lost)
+				return
+			}
 			for _, id := range ids[start:] {
 				b.pending[id] += snap[id]
 			}
@@ -171,11 +236,6 @@ func (b *sendCountBatcher) flushChunk(ctx context.Context, ids []string, snap ma
 	}
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	_, err := b.db.ExecContext(cctx, `
-		UPDATE mailing_campaigns c SET
-			sent_count = COALESCE(c.sent_count, 0) + v.n,
-			updated_at = NOW()
-		FROM (VALUES `+strings.Join(tuples, ",")+`) AS v(id, n)
-		WHERE c.id = v.id`, args...)
+	_, err := b.db.ExecContext(cctx, b.flushHead+strings.Join(tuples, ",")+b.flushTail, args...)
 	return err
 }

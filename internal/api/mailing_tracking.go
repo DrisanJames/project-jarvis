@@ -211,12 +211,17 @@ func (svc *MailingService) HandleTrackOpen(w http.ResponseWriter, r *http.Reques
 		log.Printf("TRACK OPEN MPP: campaign=%s subscriber=%s delta=%v", campaignID, subscriberID, time.Since(refAt))
 	}
 
-	svc.db.ExecContext(ctx, `UPDATE mailing_campaigns SET open_count = COALESCE(open_count, 0) + 1 WHERE id = $1`, campaignID)
+	// Counters: batched through the SES engagement batcher when it is running
+	// (tracking_engagement_sink.go), else the legacy per-event statements.
+	openFolded := TrackingEngagementSink{}.FoldOpen(campaignID, subscriberID, time.Now().UTC())
+	if !openFolded {
+		svc.db.ExecContext(ctx, `UPDATE mailing_campaigns SET open_count = COALESCE(open_count, 0) + 1 WHERE id = $1`, campaignID)
 
-	svc.db.ExecContext(ctx, `
-		UPDATE mailing_subscribers SET total_opens = COALESCE(total_opens, 0) + 1, last_open_at = NOW(), updated_at = NOW()
-		WHERE id = $1
-	`, subscriberID)
+		svc.db.ExecContext(ctx, `
+			UPDATE mailing_subscribers SET total_opens = COALESCE(total_opens, 0) + 1, last_open_at = NOW(), updated_at = NOW()
+			WHERE id = $1
+		`, subscriberID)
+	}
 
 	// Master List Migration P2 — shadow write to subscriber_domain_state.
 	// Sending domain resolved from the campaign's from_email; empty means
@@ -237,7 +242,9 @@ func (svc *MailingService) HandleTrackOpen(w http.ResponseWriter, r *http.Reques
 	`, eHash, email, domain, isp)
 	svc.recomputeInboxProfileScore(ctx, eHash)
 
-	svc.updateEngagementScore(ctx, subscriberID)
+	if !openFolded {
+		svc.updateEngagementScore(ctx, subscriberID)
+	}
 	svc.updateISPAgent(ctx, campaignID, isp, "open")
 	svc.incrOpenEngagement(isp, isMachineOpen)
 
@@ -424,12 +431,15 @@ func (svc *MailingService) HandleTrackClick(w http.ResponseWriter, r *http.Reque
 		`, campaignID, subscriberID)
 	}
 
-	svc.db.ExecContext(ctx, `UPDATE mailing_campaigns SET click_count = COALESCE(click_count, 0) + 1 WHERE id = $1`, campaignID)
+	clickFolded := TrackingEngagementSink{}.FoldClick(campaignID, subscriberID, time.Now().UTC())
+	if !clickFolded {
+		svc.db.ExecContext(ctx, `UPDATE mailing_campaigns SET click_count = COALESCE(click_count, 0) + 1 WHERE id = $1`, campaignID)
 
-	svc.db.ExecContext(ctx, `
-		UPDATE mailing_subscribers SET total_clicks = COALESCE(total_clicks, 0) + 1, last_click_at = NOW(), updated_at = NOW()
-		WHERE id = $1
-	`, subscriberID)
+		svc.db.ExecContext(ctx, `
+			UPDATE mailing_subscribers SET total_clicks = COALESCE(total_clicks, 0) + 1, last_click_at = NOW(), updated_at = NOW()
+			WHERE id = $1
+		`, subscriberID)
+	}
 
 	// Master List Migration P2 — shadow write to subscriber_domain_state.
 	sdsClickDomain := mailing.ResolveSendingDomainForCampaign(ctx, svc.db, campaignID)
@@ -448,7 +458,9 @@ func (svc *MailingService) HandleTrackClick(w http.ResponseWriter, r *http.Reque
 	`, clickEHash, email, clickDomain, isp)
 	svc.recomputeInboxProfileScore(ctx, clickEHash)
 
-	svc.updateEngagementScore(ctx, subscriberID)
+	if !clickFolded {
+		svc.updateEngagementScore(ctx, subscriberID)
+	}
 	svc.updateISPAgent(ctx, campaignID, isp, "click")
 	svc.incrClickEngagement(isp, subscriberID.String())
 

@@ -741,6 +741,10 @@ func main() {
 				} else {
 					sqsClient := sqs.NewFromConfig(awsCfg)
 					trackingConsumer = tracking.NewConsumer(sqsClient, sqsQueueURL, mailingDB)
+					// Per-event open/click counters go through the SES engagement
+					// batcher instead of 3-4 autocommit statements per event
+					// (kill switch TRACKING_ENGAGEMENT_BATCH_DISABLED=true).
+					trackingConsumer.SetEngagementSink(api.TrackingEngagementSink{})
 					// Wire the suppression hub's BRAND-SCOPED path BEFORE Start so
 					// SQS-path unsubscribes reach mailing_domain_suppressions —
 					// the email-level set the send path enforces per brand
