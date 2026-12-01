@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,6 +31,7 @@ func newFileSyncHub(t *testing.T, rc *redis.Client) (*GlobalSuppressionHub, sqlm
 	dir := t.TempDir()
 	h := NewGlobalSuppressionHub(db, "org-1", dir)
 	h.SetFileSyncRedis(rc)
+	t.Setenv("GLOBAL_SUPPRESSION_FILE_SYNC", "true") // the gated path under test; default OFF is pinned below
 	t.Setenv("GLOBAL_SUPPRESSION_FILE_LEGACY", "")
 	t.Setenv("GLOBAL_SUPPRESSION_FILE_MIN_INTERVAL_SEC", "")
 	t.Setenv("GLOBAL_SUPPRESSION_FILE_MAX_AGE_MIN", "")
@@ -231,11 +233,11 @@ func TestGlobalFileSync_LegacySwitch(t *testing.T) {
 
 type countingRepo struct {
 	SuppressionRepository
-	listCalls int
+	listCalls atomic.Int64 // incremented by the file-sync goroutine, read by the test
 }
 
 func (r *countingRepo) ListEmails(ctx context.Context, orgID string, isp ISP) ([]string, error) {
-	r.listCalls++
+	r.listCalls.Add(1)
 	return []string{"a@x.com"}, nil
 }
 
@@ -250,8 +252,8 @@ func TestISPSuppressionFiles_DefaultOffFlagRestores(t *testing.T) {
 	ss.StartFileSync(ctx)
 	ss.appendToFile(ISPGmail, "x@gmail.com")
 	time.Sleep(50 * time.Millisecond)
-	if repo.listCalls != 0 {
-		t.Fatalf("default must not query: %d ListEmails calls", repo.listCalls)
+	if n := repo.listCalls.Load(); n != 0 {
+		t.Fatalf("default must not query: %d ListEmails calls", n)
 	}
 	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
 		t.Fatalf("default must not write files, found %d", len(entries))
@@ -261,10 +263,45 @@ func TestISPSuppressionFiles_DefaultOffFlagRestores(t *testing.T) {
 	ss2 := NewSuppressionStore(repo, "org-1", dir)
 	ss2.StartFileSync(ctx)
 	deadline := time.Now().Add(2 * time.Second)
-	for repo.listCalls < len(AllISPs()) && time.Now().Before(deadline) {
+	for repo.listCalls.Load() < int64(len(AllISPs())) && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if repo.listCalls < len(AllISPs()) {
-		t.Fatalf("flag on: want %d ListEmails calls, got %d", len(AllISPs()), repo.listCalls)
+	if n := repo.listCalls.Load(); n < int64(len(AllISPs())) {
+		t.Fatalf("flag on: want %d ListEmails calls, got %d", len(AllISPs()), n)
+	}
+}
+
+// Default OFF (2026-12-01): no rebuild query, no file, no per-suppression
+// append, no copy to PMTA. Negative control: the flag turns the tick back on.
+func TestGlobalFileSync_DefaultOffFlagRestores(t *testing.T) {
+	h, mock, path := newFileSyncHub(t, nil)
+	t.Setenv("GLOBAL_SUPPRESSION_FILE_SYNC", "")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.StartFileSync(ctx)
+	h.appendToGlobalFile("x@y.com")
+	time.Sleep(50 * time.Millisecond)
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("default must not write %s (stat err %v)", path, err)
+	}
+
+	t.Setenv("GLOBAL_SUPPRESSION_FILE_SYNC", "true")
+	expectMarker(mock, 1, 0, 0)
+	expectScan(mock, fsNewSQL, "a@x.com")
+	h2ctx, h2cancel := context.WithCancel(context.Background())
+	defer h2cancel()
+	h.StartFileSync(h2ctx)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(path); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("flag on: file not built: %v", err)
 	}
 }

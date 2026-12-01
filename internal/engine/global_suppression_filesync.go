@@ -41,6 +41,7 @@ import (
 //
 // Switches:
 //
+//	GLOBAL_SUPPRESSION_FILE_SYNC=true            turn the file path on at all (default OFF)
 //	GLOBAL_SUPPRESSION_FILE_LEGACY=true          old behaviour, byte-for-byte query
 //	GLOBAL_SUPPRESSION_FILE_MAX_AGE_MIN (360)    forced rebuild at least this often
 //	GLOBAL_SUPPRESSION_FILE_MIN_INTERVAL_SEC (0) floor between rebuilds; 0 = every changed tick
@@ -50,6 +51,18 @@ const (
 	globalFileBuiltKey = "global-suppression-file:built"
 	globalFileLeaseTTL = 12 * time.Minute // > 2 ticks: a dead leader is replaced within ~12 min
 )
+
+// globalFileSyncEnabled gates the whole global-file path (5-minute rebuild,
+// copy to PMTA, per-suppression append). Default OFF since 2026-12-01: the
+// copy to PMTA A (/etc/pmta/suppressions/global_suppression.txt) exited 1 on
+// every attempt because that directory does not exist on the host, and the
+// PMTA config references no suppression file — so the 2.3M-row rebuild every
+// 5 minutes fed nothing. Send-time suppression is the in-memory hub
+// (worker/send_worker.go IsSuppressedForBrand). GLOBAL_SUPPRESSION_FILE_SYNC=true
+// (or the legacy switch) restores it.
+func globalFileSyncEnabled() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("GLOBAL_SUPPRESSION_FILE_SYNC")), "true") || globalFileSyncLegacy()
+}
 
 func globalFileSyncLegacy() bool {
 	return strings.EqualFold(strings.TrimSpace(os.Getenv("GLOBAL_SUPPRESSION_FILE_LEGACY")), "true")

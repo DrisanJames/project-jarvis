@@ -783,7 +783,7 @@ func (h *GlobalSuppressionHub) fanOut(e SuppressionEvent) {
 // --- File Sync ---
 
 func (h *GlobalSuppressionHub) appendToGlobalFile(email string) {
-	if h.globalFilePath == "" {
+	if h.globalFilePath == "" || !globalFileSyncEnabled() {
 		return
 	}
 	f, err := os.OpenFile(h.globalFilePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
@@ -795,8 +795,14 @@ func (h *GlobalSuppressionHub) appendToGlobalFile(email string) {
 }
 
 // StartFileSync periodically rebuilds the global PMTA suppression file.
+// OFF by default (see globalFileSyncEnabled): nothing on the PMTA hosts reads
+// the file, and send-time suppression is the in-memory hub.
 func (h *GlobalSuppressionHub) StartFileSync(ctx context.Context) {
 	if h.suppressionDir == "" {
+		return
+	}
+	if !globalFileSyncEnabled() {
+		log.Printf("[global-suppression] PMTA file sync OFF (GLOBAL_SUPPRESSION_FILE_SYNC=true restores it); send-time suppression is the in-memory hub")
 		return
 	}
 	os.MkdirAll(h.suppressionDir, 0755)
