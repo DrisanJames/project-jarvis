@@ -882,3 +882,20 @@ func TestSelfCheck_ProgressProbesLegacySwitch(t *testing.T) {
 		t.Fatalf("legacy oldest-queued probe:\n%s", o)
 	}
 }
+
+// /health must let an operator tell a slow tick from a dead checker: while a
+// tick runs, tick_running_seconds is non-zero even though checked_at has not
+// moved; once no tick runs it is zero again.
+func TestSendLiveness_ReportsTickInProgress(t *testing.T) {
+	prev := sendLivenessTickStart.Load()
+	defer sendLivenessTickStart.Store(prev)
+
+	sendLivenessTickStart.Store(0)
+	if got := CurrentSendLiveness().TickRunningSeconds; got != 0 {
+		t.Fatalf("no tick running: tick_running_seconds = %v", got)
+	}
+	sendLivenessTickStart.Store(time.Now().Add(-90 * time.Second).UnixNano())
+	if got := CurrentSendLiveness().TickRunningSeconds; got < 89 || got > 120 {
+		t.Fatalf("tick running for 90s: tick_running_seconds = %v", got)
+	}
+}

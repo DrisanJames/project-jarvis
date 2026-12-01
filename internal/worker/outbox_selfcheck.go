@@ -225,6 +225,15 @@ type SendLivenessSnapshot struct {
 	QueueReadyRows int64      `json:"queue_ready_rows"`
 	CheckedAt      *time.Time `json:"checked_at"`
 	Errors         []string   `json:"errors,omitempty"`
+	// TickSeconds is how long the tick that produced this snapshot took.
+	// TickRunningSeconds is filled live at /health time while a tick is in
+	// progress. checked_at only moves when a tick FINISHES, and a tick is a
+	// dozen serial probes of up to 130 s each — so on a saturated database
+	// checked_at can sit still for many minutes while the checker is alive.
+	// Old checked_at + tick_running_seconds > 0 = slow tick; old checked_at
+	// with no tick running for longer than the interval = checker dead.
+	TickSeconds        float64 `json:"tick_seconds"`
+	TickRunningSeconds float64 `json:"tick_running_seconds,omitempty"`
 
 	// ISP dispatcher counters (send_worker.go), read LIVE at /health time —
 	// not on the 5-min self-check tick. Per process (each ECS task reports its
@@ -248,11 +257,18 @@ type SendLivenessSnapshot struct {
 // never opens a connection (the /health fast path has no DB access by design).
 var sendLiveness atomic.Value
 
+// sendLivenessTickStart is the UnixNano start of the tick in progress, 0 when
+// no tick is running.
+var sendLivenessTickStart atomic.Int64
+
 // CurrentSendLiveness returns the latest published snapshot. Before the first
 // tick completes it returns the zero value with a nil CheckedAt — which reads
 // on /health as "not yet measured", never as "healthy".
 func CurrentSendLiveness() SendLivenessSnapshot {
 	v, _ := sendLiveness.Load().(SendLivenessSnapshot)
+	if st := sendLivenessTickStart.Load(); st > 0 {
+		v.TickRunningSeconds = time.Since(time.Unix(0, st)).Seconds()
+	}
 	v.DispatcherTracked = dispTracked.Load()
 	v.RefreshMsLast = dispRefreshMs.Load()
 	v.ScansFailed = dispScansFailed.Load()
@@ -389,6 +405,9 @@ func (c *OutboxSelfCheck) Start(ctx context.Context) {
 // not short-circuit the others — we want operators to see every problem each
 // tick surfaces, not just the first.
 func (c *OutboxSelfCheck) runOnce(ctx context.Context) {
+	tickStart := time.Now()
+	sendLivenessTickStart.Store(tickStart.UnixNano())
+	defer sendLivenessTickStart.Store(0)
 	// Hygiene first: terminalize zombie 'queued' rows so the age/backlog signals
 	// below reflect only live work. Each step manages its own per-query budget
 	// via runWithTimeout, so a slow sweep can't starve the checks.
@@ -415,6 +434,7 @@ func (c *OutboxSelfCheck) runOnce(ctx context.Context) {
 
 	now := time.Now().UTC()
 	snap.CheckedAt = &now
+	snap.TickSeconds = now.Sub(tickStart).Seconds()
 	sendLiveness.Store(snap)
 }
 
