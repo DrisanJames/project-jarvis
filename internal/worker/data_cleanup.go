@@ -632,22 +632,35 @@ func (dc *DataCleanupWorker) cleanupPlanRecipients(ctx context.Context) {
 // the 30-day floor keeps recent waves auditable. The NOT EXISTS probe is
 // index-driven via the partial idx_queue_content_snapshot_id, and the volume
 // is small enough that a single batched pass per cycle suffices.
+//
+// Retention rule (2026-12-01): a snapshot is deleted only when (a) no queue
+// row of ANY status references it — so it outlives every queued, retrying and
+// dead-lettered row — (b) no snapshot redirects to it via superseded_by, and
+// (c) it was neither created nor reused (last_used_at) in the last 30 days,
+// re-checked on the locked row so a concurrent reuse touch wins the race.
 // ---------------------------------------------------------------------------
 func (dc *DataCleanupWorker) cleanupContentSnapshots(ctx context.Context) {
 	total := dc.batchDelete(ctx, "mailing_content_snapshots", `
 		WITH doomed AS (
 			SELECT s.id
 			FROM mailing_content_snapshots s
-			WHERE s.created_at < NOW() - INTERVAL '30 days'
+			WHERE COALESCE(s.last_used_at, s.created_at) < NOW() - INTERVAL '30 days'
 			  AND NOT EXISTS (
 				SELECT 1 FROM mailing_campaign_queue q
 				WHERE q.content_snapshot_id = s.id
+			  )
+			  AND NOT EXISTS (
+				SELECT 1 FROM mailing_content_snapshots r
+				WHERE r.superseded_by = s.id
 			  )
 			LIMIT $1
 		)
 		DELETE FROM mailing_content_snapshots s
 		USING doomed
 		WHERE s.id = doomed.id
+		  -- Re-checked on the row version the DELETE actually locks: a wave
+		  -- that just reused this snapshot (touchContentSnapshot) wins.
+		  AND COALESCE(s.last_used_at, s.created_at) < NOW() - INTERVAL '30 days'
 	`)
 	if total > 0 {
 		log.Printf("[DataCleanup] Removed %d unreferenced content snapshots older than 30 days", total)

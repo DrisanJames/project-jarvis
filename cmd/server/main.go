@@ -2532,6 +2532,16 @@ var criticalSendPathDDL = []struct {
 		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	)`},
 	{"add_queue_content_snapshot_id", `ALTER TABLE mailing_campaign_queue ADD COLUMN IF NOT EXISTS content_snapshot_id UUID`},
+	// Snapshot swap + reuse clock (2026-12-01, operator ruling item 16):
+	// superseded_by redirects every queue row pointing at a snapshot to a
+	// corrected one (worker/content_snapshot.go resolveSnapshotRedirect);
+	// last_used_at is the retention clock bumped on hash reuse so the 30-day
+	// cleanup can't delete a snapshot a just-enqueued wave points at. Both are
+	// nullable/no-default on a ~7k-row table (catalog-only). The send path
+	// DEGRADES if they are absent (redirect lookup soft-fails to the original
+	// snapshot; reuse touch is skipped) — they are here so they land first.
+	{"add_content_snapshots_superseded_by", `ALTER TABLE mailing_content_snapshots ADD COLUMN IF NOT EXISTS superseded_by UUID`},
+	{"add_content_snapshots_last_used_at", `ALTER TABLE mailing_content_snapshots ADD COLUMN IF NOT EXISTS last_used_at TIMESTAMPTZ`},
 	// Per-vertical partner-drip follow-up ladders (operator 2026-06-11):
 	// NULL vertical = the shared/global fallback chain.
 	{"add_followup_creatives_vertical", `ALTER TABLE partner_drip_followup_creatives ADD COLUMN IF NOT EXISTS vertical TEXT`},
