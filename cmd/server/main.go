@@ -3099,8 +3099,9 @@ var concurrentIndexSpecs = []struct {
 		"CREATE INDEX IF NOT EXISTS", "CREATE INDEX CONCURRENTLY IF NOT EXISTS", 1)},
 	// Audience enumeration over the 18.4M-row subscriber heap.
 	{"idx_subscribers_audience_scan", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_subscribers_audience_scan ON mailing_subscribers (list_id, status, created_at, id) WHERE status IN ('active','confirmed')`},
-	// GIN over an 18.4M-row JSONB column — the most expensive build in the set.
-	{"idx_subscribers_source_metadata_gin", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_subscribers_source_metadata_gin ON mailing_subscribers USING gin (source_metadata)`},
+	// idx_subscribers_source_metadata_gin was here (GIN over the JSONB column).
+	// Removed 2026-12-01 with six other never-scanned indexes so boot no longer
+	// rebuilds them once they are dropped; see TestBootDDLDoesNotRecreateRetiredIndexes.
 
 	// ---- Drip Supply Chain reservation binding (REQ-118 §1.3, 2026-09-03) ----
 	// Reverse lookup allocation -> claimed rows: the transition service's
@@ -5515,7 +5516,6 @@ func runStartupMigrations(db *sql.DB) {
 		{"outbox_idempotency_unique_idx", `CREATE UNIQUE INDEX IF NOT EXISTS uq_mcq_idempotency_key ON mailing_campaign_queue (idempotency_key) WHERE idempotency_key IS NOT NULL`},
 		{"outbox_stuck_submitting_idx", `CREATE INDEX IF NOT EXISTS idx_mcq_stuck_submitting ON mailing_campaign_queue (locked_at) WHERE status = 'submitting'`},
 		{"outbox_next_attempt_idx", `CREATE INDEX IF NOT EXISTS idx_mcq_next_attempt ON mailing_campaign_queue (priority, created_at) WHERE status = 'failed_retryable' AND next_attempt_at IS NOT NULL`},
-		{"outbox_message_id_idx", `CREATE INDEX IF NOT EXISTS idx_mcq_message_id ON mailing_campaign_queue (message_id) WHERE message_id IS NOT NULL`},
 		// Expand the status CHECK constraint to accept the durable-outbox
 		// state-machine values (submitting, accepted, failed_retryable,
 		// failed_permanent) alongside every value currently in production use.
@@ -5613,7 +5613,7 @@ func runStartupMigrations(db *sql.DB) {
 			UNIQUE (isp_plan_id, subscriber_id)
 		)`},
 		{"create_pmta_plan_recipients_indexes", `CREATE INDEX IF NOT EXISTS idx_campaign_plan_recipients_plan ON mailing_campaign_plan_recipients(isp_plan_id, status, selection_rank); CREATE INDEX IF NOT EXISTS idx_campaign_plan_recipients_wave ON mailing_campaign_plan_recipients(wave_id)`},
-		{"create_queue_wave_indexes", `CREATE INDEX IF NOT EXISTS idx_queue_wave_id ON mailing_campaign_queue(wave_id); CREATE INDEX IF NOT EXISTS idx_queue_plan_id ON mailing_campaign_queue(isp_plan_id); CREATE INDEX IF NOT EXISTS idx_queue_campaign_wave_schedule ON mailing_campaign_queue(campaign_id, wave_id, scheduled_at)`},
+		{"create_queue_wave_indexes", `CREATE INDEX IF NOT EXISTS idx_queue_wave_id ON mailing_campaign_queue(wave_id); CREATE INDEX IF NOT EXISTS idx_queue_campaign_wave_schedule ON mailing_campaign_queue(campaign_id, wave_id, scheduled_at)`},
 		{"create_suppressions_table", `CREATE TABLE IF NOT EXISTS mailing_suppressions (
 			id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
 			email VARCHAR(255) NOT NULL,
@@ -9944,9 +9944,6 @@ END $$`},
 		)`},
 		{"phase21_sds_idx_domain_last_mailed", `CREATE INDEX IF NOT EXISTS idx_sds_domain_last_mailed ON mailing_subscriber_domain_state (sending_domain, last_mailed_at)`},
 		{"phase21_sds_idx_domain_warmup", `CREATE INDEX IF NOT EXISTS idx_sds_domain_warmup ON mailing_subscriber_domain_state (sending_domain, warmup_status)`},
-		{"phase21_sds_idx_domain_score", `CREATE INDEX IF NOT EXISTS idx_sds_domain_score ON mailing_subscriber_domain_state (sending_domain, score_local)`},
-		{"phase21_sds_idx_domain_last_open", `CREATE INDEX IF NOT EXISTS idx_sds_domain_last_open ON mailing_subscriber_domain_state (sending_domain, last_open_at)`},
-		{"phase21_sds_idx_mailable", `CREATE INDEX IF NOT EXISTS idx_sds_mailable ON mailing_subscriber_domain_state (subscriber_id) WHERE unsubscribed_at IS NULL AND hard_bounced_at IS NULL`},
 		{"phase21_sds_idx_subscriber", `CREATE INDEX IF NOT EXISTS idx_sds_subscriber ON mailing_subscriber_domain_state (subscriber_id)`},
 
 		// === SDS state machine extension (per-domain engagement engine, 2026-05-09) ===
@@ -10516,7 +10513,6 @@ END $$`},
 			first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 			PRIMARY KEY (campaign_id, subscriber_id)
 		)`},
-		{"idx_mailing_open_dedupe_first_seen", `CREATE INDEX IF NOT EXISTS idx_mailing_open_dedupe_first_seen ON mailing_open_dedupe(first_seen_at DESC)`},
 
 		// ---------------------------------------------------------------------
 		// May 11 2026: Re-assert AOL carve from May 8.
@@ -14118,7 +14114,6 @@ func runAdminMigrations() {
 		{"add_queue_audience_source_id_admin", `ALTER TABLE mailing_campaign_queue ADD COLUMN IF NOT EXISTS audience_source_id UUID`},
 		{"create_queue_wave_indexes_admin", `
 			CREATE INDEX IF NOT EXISTS idx_queue_wave_id ON mailing_campaign_queue(wave_id);
-			CREATE INDEX IF NOT EXISTS idx_queue_plan_id ON mailing_campaign_queue(isp_plan_id);
 			CREATE INDEX IF NOT EXISTS idx_queue_campaign_wave_schedule ON mailing_campaign_queue(campaign_id, wave_id, scheduled_at)
 		`},
 		{"cold_storage_176", `UPDATE mailing_ip_addresses SET status = 'cold', warmup_stage = 'paused', reputation_score = 0, updated_at = NOW() WHERE ip_address = '15.204.22.176'`},

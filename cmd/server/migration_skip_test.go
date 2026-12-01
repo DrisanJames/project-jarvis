@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -529,7 +530,6 @@ func TestRevehicledTargetsHaveAHome(t *testing.T) {
 	}
 	for _, want := range []string{
 		"idx_mte_click_verdict", "idx_subscribers_audience_scan",
-		"idx_subscribers_source_metadata_gin",
 	} {
 		if !names[want] {
 			t.Errorf("%s left the migration slice but is not in concurrentIndexSpecs", want)
@@ -544,6 +544,35 @@ func TestRevehicledTargetsHaveAHome(t *testing.T) {
 	} {
 		if !cols[want] {
 			t.Errorf("%s left the migration slice but is not in partitionedColumnSpecs", want)
+		}
+	}
+}
+
+// Indexes retired on 2026-12-01 (never scanned in prod; the drops themselves
+// are an operator decision). Boot must not create them again: a CREATE INDEX
+// IF NOT EXISTS left behind would silently rebuild a dropped index on the next
+// deploy. idx_message_log_message_id was dropped live the same day (ledger
+// cl-20261201-204429-18c5) and is pinned here too.
+func TestBootDDLDoesNotRecreateRetiredIndexes(t *testing.T) {
+	src, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, idx := range []string{
+		"idx_mcq_message_id", "idx_sds_domain_score", "idx_sds_domain_last_open",
+		"idx_sds_mailable", "idx_subscribers_source_metadata_gin",
+		"idx_mailing_open_dedupe_first_seen", "idx_queue_plan_id",
+		"idx_message_log_message_id",
+	} {
+		re := regexp.MustCompile(`(?i)CREATE\s+(UNIQUE\s+)?INDEX\s+(CONCURRENTLY\s+)?(IF NOT EXISTS\s+)?` + idx + `\b`)
+		if re.Match(src) {
+			t.Errorf("boot DDL still creates retired index %s", idx)
+		}
+	}
+	// Negative control: the neighbours that stay must still be created.
+	for _, keep := range []string{"idx_queue_wave_id", "idx_queue_campaign_wave_schedule", "idx_sds_domain_last_mailed", "idx_mcq_stuck_submitting"} {
+		if !regexp.MustCompile(`INDEX (CONCURRENTLY )?IF NOT EXISTS ` + keep + `\b`).Match(src) {
+			t.Errorf("%s must still be created at boot", keep)
 		}
 	}
 }
