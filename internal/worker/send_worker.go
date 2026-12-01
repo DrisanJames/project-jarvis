@@ -66,6 +66,10 @@ type SendWorkerPool struct {
 	// inline (LRU + singleflight; see content_snapshot.go).
 	snapshotCache *SnapshotCache
 
+	// sentCounts folds per-message mailing_campaigns.sent_count increments
+	// into one periodic multi-row UPDATE (send_count_batcher.go).
+	sentCounts *sendCountBatcher
+
 	// Partner-dataset stamp resolution state (REQ-034). The per-claim-batch
 	// subscriber→partner_clean_queue lookup stays DORMANT until the
 	// idx_pcq_subscriber_id concurrent index is verified valid — without it
@@ -445,6 +449,7 @@ func NewSendWorkerPool(db *sql.DB, numWorkers int) *SendWorkerPool {
 		pollInterval:      100 * time.Millisecond, // Poll frequently for low latency
 		throughputTracker: NewDomainThroughputTracker(60 * time.Second),
 		snapshotCache:     NewSnapshotCache(defaultSnapshotCacheSize),
+		sentCounts:        newSendCountBatcher(db),
 	}
 }
 
@@ -855,6 +860,9 @@ func (p *SendWorkerPool) Start() {
 	log.Printf("SendWorkerPool: Starting %d channel workers (batch_size=%d, channel_buf=%d)", p.numWorkers, p.batchSize, p.batchSize*2)
 
 	p.registerWorker()
+	if p.sentCounts != nil {
+		p.sentCounts.Start()
+	}
 
 	go p.heartbeatLoop()
 	go p.throughputLogLoop()
@@ -886,6 +894,9 @@ func (p *SendWorkerPool) Stop() {
 
 	log.Println("SendWorkerPool: Stopping workers...")
 	p.wg.Wait()
+	if p.sentCounts != nil {
+		p.sentCounts.Stop()
+	}
 
 	// Deregister worker
 	p.deregisterWorker()
@@ -2303,7 +2314,11 @@ func (p *SendWorkerPool) processItem(item QueueItem) error {
 	}
 
 	// Update campaign sent count and subscriber email count
-	p.db.ExecContext(ctx, `UPDATE mailing_campaigns SET sent_count = COALESCE(sent_count, 0) + 1, updated_at = NOW() WHERE id = $1`, item.CampaignID)
+	if p.sentCounts != nil {
+		p.sentCounts.Add(ctx, item.CampaignID.String())
+	} else {
+		p.db.ExecContext(ctx, `UPDATE mailing_campaigns SET sent_count = COALESCE(sent_count, 0) + 1, updated_at = NOW() WHERE id = $1`, item.CampaignID)
+	}
 	p.db.ExecContext(ctx, `UPDATE mailing_subscribers SET total_emails_received = COALESCE(total_emails_received, 0) + 1, updated_at = NOW() WHERE id = $1`, item.SubscriberID)
 
 	return nil

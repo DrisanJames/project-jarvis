@@ -1,0 +1,181 @@
+package worker
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"log"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// send_count_batcher.go takes mailing_campaigns.sent_count off the per-message
+// send path.
+//
+// THE PROBLEM (measured in production 2026-12-01 11:51 MT)
+// Every successful send ran
+//
+//	UPDATE mailing_campaigns SET sent_count = sent_count + 1 WHERE id = $1
+//
+// synchronously inside the worker. With the day's volume concentrated in a few
+// large campaigns, all 50 send workers (25 per task x 2) serialize on the same
+// few campaign rows; the SES engagement batcher's multi-row flush
+// (api/ses_engagement_batcher.go) then waits on those rows while holding
+// others, and the two form a convoy. Eight pg_stat_activity samples over 30 s:
+// 37-50 of the 50 workers were in Lock waits on this one statement; waits up
+// to 28 s. sent_last_15m fell from ~70k to ~42k while the queue grew.
+//
+// THE FIX — same shape as the SES engagement batcher: fold increments in
+// memory and flush every interval as ONE statement over all campaigns, rows in
+// a stable order (no deadlocks with the engagement flush, which sorts the same
+// way). sent_count becomes eventually consistent within one interval; it is a
+// reporting rollup (mailing_message_log is the per-message record).
+//
+// Kill switch: SEND_COUNT_BATCH_DISABLED=true restores the synchronous
+// per-message UPDATE without a code change. SEND_COUNT_FLUSH_MS sets the
+// interval (default 2000, clamped 200..30000).
+
+type sendCountBatcher struct {
+	db       *sql.DB
+	disabled bool
+	interval time.Duration
+
+	mu      sync.Mutex
+	pending map[string]int64
+
+	stopOnce sync.Once
+	stopCh   chan struct{}
+	doneCh   chan struct{}
+}
+
+const sendCountFlushChunk = 500
+
+func newSendCountBatcher(db *sql.DB) *sendCountBatcher {
+	b := &sendCountBatcher{
+		db:       db,
+		disabled: strings.EqualFold(strings.TrimSpace(os.Getenv("SEND_COUNT_BATCH_DISABLED")), "true"),
+		interval: 2 * time.Second,
+		pending:  make(map[string]int64),
+		stopCh:   make(chan struct{}),
+		doneCh:   make(chan struct{}),
+	}
+	if raw := strings.TrimSpace(os.Getenv("SEND_COUNT_FLUSH_MS")); raw != "" {
+		if ms, err := strconv.Atoi(raw); err == nil {
+			if ms < 200 {
+				ms = 200
+			}
+			if ms > 30000 {
+				ms = 30000
+			}
+			b.interval = time.Duration(ms) * time.Millisecond
+		}
+	}
+	return b
+}
+
+// Add records one sent message for campaignID. In disabled mode it runs the
+// legacy synchronous UPDATE.
+func (b *sendCountBatcher) Add(ctx context.Context, campaignID string) {
+	if campaignID == "" {
+		return
+	}
+	if b.disabled {
+		b.db.ExecContext(ctx, `UPDATE mailing_campaigns SET sent_count = COALESCE(sent_count, 0) + 1, updated_at = NOW() WHERE id = $1`, campaignID)
+		return
+	}
+	b.mu.Lock()
+	b.pending[campaignID]++
+	b.mu.Unlock()
+}
+
+// Start runs the flush loop until Stop. Stop drains a final flush.
+func (b *sendCountBatcher) Start() {
+	go func() {
+		defer close(b.doneCh)
+		t := time.NewTicker(b.interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-b.stopCh:
+				b.Flush(context.Background())
+				return
+			case <-t.C:
+				b.Flush(context.Background())
+			}
+		}
+	}()
+}
+
+// Stop drains pending counts and waits (bounded) for the loop to exit.
+func (b *sendCountBatcher) Stop() {
+	b.stopOnce.Do(func() { close(b.stopCh) })
+	select {
+	case <-b.doneCh:
+	case <-time.After(30 * time.Second):
+		log.Printf("[SendCountBatcher] stop timed out waiting for final flush")
+	}
+}
+
+// Flush writes every pending delta. On a failed chunk the unwritten deltas are
+// merged back so the next tick retries them.
+func (b *sendCountBatcher) Flush(ctx context.Context) {
+	b.mu.Lock()
+	if len(b.pending) == 0 {
+		b.mu.Unlock()
+		return
+	}
+	snap := b.pending
+	b.pending = make(map[string]int64, len(snap))
+	b.mu.Unlock()
+
+	ids := make([]string, 0, len(snap))
+	for id, n := range snap {
+		if n > 0 {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+
+	for start := 0; start < len(ids); start += sendCountFlushChunk {
+		end := start + sendCountFlushChunk
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
+		if err := b.flushChunk(ctx, chunk, snap); err != nil {
+			log.Printf("[SendCountBatcher] flush of %d campaigns failed, retrying next tick: %v", len(ids)-start, err)
+			b.mu.Lock()
+			for _, id := range ids[start:] {
+				b.pending[id] += snap[id]
+			}
+			b.mu.Unlock()
+			return
+		}
+	}
+}
+
+func (b *sendCountBatcher) flushChunk(ctx context.Context, ids []string, snap map[string]int64) error {
+	tuples := make([]string, 0, len(ids))
+	args := make([]interface{}, 0, len(ids)*2)
+	for i, id := range ids {
+		if i == 0 {
+			tuples = append(tuples, "($1::uuid,$2::bigint)")
+		} else {
+			tuples = append(tuples, fmt.Sprintf("($%d,$%d)", i*2+1, i*2+2))
+		}
+		args = append(args, id, snap[id])
+	}
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	_, err := b.db.ExecContext(cctx, `
+		UPDATE mailing_campaigns c SET
+			sent_count = COALESCE(c.sent_count, 0) + v.n,
+			updated_at = NOW()
+		FROM (VALUES `+strings.Join(tuples, ",")+`) AS v(id, n)
+		WHERE c.id = v.id`, args...)
+	return err
+}
