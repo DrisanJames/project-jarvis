@@ -124,6 +124,9 @@ func (hc *HealthChecker) HandleHealth(w http.ResponseWriter, r *http.Request) {
 		// Per-send side-effect write-behind (in-memory). pending_sends growing or
 		// blocked_adds climbing = the flush cannot keep up with sending.
 		"send_effects": worker.CurrentSendEffectsStatus(),
+		// Tracking-event retention: mode and the monthly partitions wholly past
+		// retention (catalog read by the cleanup pass; nothing is dropped).
+		"tracking_retention": worker.CurrentTrackingRetentionStatus(),
 		// Send liveness (REQ-087). Published by the OutboxSelfCheck tick every
 		// 5 min; read lock-free here so /health stays a no-DB fast path. The
 		// SK-4 signature is unlanded_recipients > 0 with sent_last_15m == 0.

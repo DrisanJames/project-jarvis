@@ -697,6 +697,13 @@ func (dc *DataCleanupWorker) cleanupProcessedAcctRaw(ctx context.Context) {
 // cleanupTrackingEvents — Delete tracking events older than 90 days.
 // ---------------------------------------------------------------------------
 func (dc *DataCleanupWorker) cleanupTrackingEvents(ctx context.Context) {
+	// TRACKING_RETENTION_MODE=partition (default off): no row DELETE; whole
+	// expired partitions are listed for the operator instead
+	// (tracking_partition_retention.go).
+	if trackingRetentionPartitionMode() {
+		dc.trackingPartitionRetention(ctx)
+		return
+	}
 	total := dc.batchDelete(ctx, "mailing_tracking_events", `
 		DELETE FROM mailing_tracking_events
 		WHERE id IN (
