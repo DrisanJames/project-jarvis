@@ -153,6 +153,12 @@ func main() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 
+	// sendPathStopped is closed by the shutdown goroutine once the send worker
+	// pool has stopped (workers finished, write-behind batchers drained). main
+	// waits on it (bounded) before draining the engagement batchers and
+	// exiting; nil when the mailing platform is not wired.
+	var sendPathStopped chan struct{}
+
 	// Initialize authentication manager if enabled
 	var authManager *auth.AuthManager
 	if cfg.Auth.Enabled && cfg.Auth.GoogleClientID != "" {
@@ -1801,16 +1807,22 @@ func main() {
 				}
 			}
 
-			// Ensure workers stop on shutdown (H12)
+			// Ensure workers stop on shutdown (H12). Order: consumers first (no
+			// new opens/clicks folded), then the send workers, whose Stop waits
+			// for in-flight sends and then drains the write-behind batchers
+			// (send counts, subscriber received, send effects incl.
+			// last_mailed_at). main waits on sendPathStopped before exiting.
+			sendPathStopped = make(chan struct{})
 			go func() {
 				<-ctx.Done()
-				campaignScheduler.Stop()
-				sendWorkerPool.Stop()
-				offerSuppWorker.Stop()
-				server.StopDeltaSyncWorker()
 				if trackingConsumer != nil {
 					trackingConsumer.Stop()
 				}
+				campaignScheduler.Stop()
+				sendWorkerPool.Stop()
+				close(sendPathStopped)
+				offerSuppWorker.Stop()
+				server.StopDeltaSyncWorker()
 				if normalizer != nil {
 					normalizer.Stop()
 				}
@@ -2396,6 +2408,21 @@ func main() {
 	// Stop the Kafka event backbone (consumers, flag pollers, then flush+close
 	// the producer taps). Safe no-op on a nil/dark handle.
 	eventBus.Stop()
+
+	// Wait for the send path to stop: workers finish their in-flight sends,
+	// then the write-behind batchers drain. Without this wait main returned
+	// while the drain was still running and the last ~1 s of side effects
+	// (message_log, 'sent' events, last_mailed_at) died with the process.
+	// Bounded so a wedged worker cannot hold the task past ECS stopTimeout
+	// (120 s, deploy/prepare_task_definition.py).
+	if sendPathStopped != nil {
+		select {
+		case <-sendPathStopped:
+			log.Println("Send path stopped and drained")
+		case <-time.After(85 * time.Second):
+			log.Println("WARNING: send path did not stop within 85s — continuing shutdown")
+		}
+	}
 
 	// Drain buffered SES webhook events before the task dies. SNS has already
 	// been told 200 for these, and the subscription has no dead-letter queue,

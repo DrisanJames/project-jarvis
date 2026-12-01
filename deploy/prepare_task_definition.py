@@ -168,6 +168,12 @@ def main(argv=None) -> int:
     if args.image_uri:
         target["image"] = args.image_uri
 
+    # Graceful-stop budget. The server's shutdown waits up to 85 s for the send
+    # workers to finish and the write-behind batchers to drain, then drains the
+    # SES engagement batcher (20 s) and the HTTP server (10 s). The ECS default
+    # (30 s) SIGKILLs it mid-drain; 120 s is the Fargate maximum.
+    target["stopTimeout"] = 120
+
     stamps = {
         "APP_VERSION": args.git_sha,
         "APP_GIT_SHA": args.git_sha,
