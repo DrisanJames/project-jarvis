@@ -824,28 +824,79 @@ func (h *SESEventsHandler) applyOpenEngagement(ctx context.Context, campaignID u
 // and unique_open_count is inflated. Six months is generous enough that the
 // error is negligible while still pruning most partitions — correctness first,
 // then the speed-up.
+//
+// 2026-12-01: the lower bound is now the LATER of "180 days ago" and "the
+// campaign's creation minus a day". No event of a campaign can precede the
+// campaign row, so for every campaign the answer is identical to the 180-day
+// form — but a campaign created this week now probes 1–2 monthly partitions
+// instead of ~7 (this statement: 126M calls, 83.6 ms mean, 3.0 billion blocks
+// read in pg_stat_statements). The creation time is immutable and cached per
+// campaign; if it cannot be read the 180-day bound is used unchanged.
+// Kill switch: SES_FIRST_EVENT_CAMPAIGN_BOUND_DISABLED=true.
 func (h *SESEventsHandler) isFirstEventForCampaign(ctx context.Context, campaignID, subID uuid.UUID, eventType string, humanOnly bool) bool {
 	qctx, cancel := context.WithTimeout(ctx, sesSideEffectTimeout())
 	defer cancel()
+
+	lower := firstEventLowerBound(qctx, h.db, campaignID, time.Now())
 
 	q := `
 		SELECT COUNT(*) FROM (
 			SELECT 1 FROM mailing_tracking_events
 			WHERE campaign_id = $1 AND subscriber_id = $2 AND event_type = $3
-			  AND event_at >= NOW() - INTERVAL '180 days'`
+			  AND event_at >= $4`
 	if humanOnly {
 		q += ` AND NOT COALESCE(is_machine_click, false)`
 	}
 	q += ` LIMIT 2 ) x`
 
 	var n int
-	if err := h.db.QueryRowContext(qctx, q, campaignID, subID, eventType).Scan(&n); err != nil {
+	if err := h.db.QueryRowContext(qctx, q, campaignID, subID, eventType, lower).Scan(&n); err != nil {
 		// On error do NOT guess "unique" — an over-count is a silent metric lie.
 		atomic.AddUint64(&sesEngagementFailed, 1)
 		log.Printf("[ses-events] unique-check %s failed: %v", eventType, err)
 		return false
 	}
 	return n == 1
+}
+
+const (
+	firstEventMaxLookback   = 180 * 24 * time.Hour
+	firstEventCreatedMargin = 24 * time.Hour
+)
+
+var (
+	campaignCreatedMu    sync.RWMutex
+	campaignCreatedCache = map[uuid.UUID]time.Time{}
+)
+
+// firstEventLowerBound returns the event_at floor for the first-event probe:
+// max(now-180d, campaign.created_at-1d), or now-180d when the creation time is
+// unknown or the kill switch is set.
+func firstEventLowerBound(ctx context.Context, db *sql.DB, campaignID uuid.UUID, now time.Time) time.Time {
+	floor := now.Add(-firstEventMaxLookback)
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("SES_FIRST_EVENT_CAMPAIGN_BOUND_DISABLED")), "true") {
+		return floor
+	}
+	campaignCreatedMu.RLock()
+	created, ok := campaignCreatedCache[campaignID]
+	campaignCreatedMu.RUnlock()
+	if !ok {
+		var c sql.NullTime
+		if err := db.QueryRowContext(ctx, `SELECT created_at FROM mailing_campaigns WHERE id = $1`, campaignID).Scan(&c); err != nil || !c.Valid {
+			return floor // unknown → the unchanged 180-day bound; not cached, retried next event
+		}
+		created = c.Time
+		campaignCreatedMu.Lock()
+		if len(campaignCreatedCache) > 20000 {
+			campaignCreatedCache = map[uuid.UUID]time.Time{}
+		}
+		campaignCreatedCache[campaignID] = created
+		campaignCreatedMu.Unlock()
+	}
+	if b := created.Add(-firstEventCreatedMargin); b.After(floor) {
+		return b
+	}
+	return floor
 }
 
 // applyClickEngagement mirrors HandleTrackClick's durable side-effects for SES
