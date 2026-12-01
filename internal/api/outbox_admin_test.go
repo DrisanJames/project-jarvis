@@ -126,6 +126,7 @@ func TestSnapshot_DeepCopiesMap(t *testing.T) {
 // against go-sqlmock. Every query the refresher issues must be expected or
 // the test fails at ExpectationsWereMet.
 func TestRefreshOutboxSummary_PopulatesCache(t *testing.T) {
+	t.Setenv("OUTBOX_SUMMARY_LEGACY_SCANS", "true") // pins the original probes
 	db, mock := newOutboxMockDB(t)
 
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT status, COUNT(*)::int")).
@@ -172,6 +173,7 @@ func TestRefreshOutboxSummary_PopulatesCache(t *testing.T) {
 // idempotency_key counts forward (both are full scans of the 21 GB queue) and
 // issues neither query; the 5-minute counts still run every refresh.
 func TestRefreshOutboxSummary_IdempotencyCountsHourly(t *testing.T) {
+	t.Setenv("OUTBOX_SUMMARY_LEGACY_SCANS", "true") // pins the original probes
 	db, mock := newOutboxMockDB(t)
 	cache := &OutboxSummaryCache{}
 	cache.store(OutboxSummaryResponse{IdempotencyKeyedRows: 42, IdempotencyNullRows: 8, DepthByStatus: map[string]int{}})
@@ -206,6 +208,7 @@ func TestRefreshOutboxSummary_IdempotencyCountsHourly(t *testing.T) {
 // previous-good snapshot remains readable so dashboards don't blink empty
 // mid-incident.
 func TestRefreshOutboxSummary_DepthFailureKeepsPreviousCache(t *testing.T) {
+	t.Setenv("OUTBOX_SUMMARY_LEGACY_SCANS", "true") // pins the original probes
 	db, mock := newOutboxMockDB(t)
 
 	cache := &OutboxSummaryCache{}
@@ -382,4 +385,49 @@ func TestOutboxSummary_ResponseShapeStable(t *testing.T) {
 	require.True(t, strings.Contains(body, `"idempotency_keyed_rows"`))
 	require.True(t, strings.Contains(body, `"last_5min_sent"`))
 	require.True(t, strings.Contains(body, `"cache_age_seconds"`))
+}
+
+// Default (indexed) mode: no statement scans the whole queue. Live statuses
+// are counted exactly, terminal ones come from planner statistics and are
+// labelled, idempotency counts come from the catalog, sent comes from the
+// message log, inserted reads -1 (not measured).
+func TestRefreshOutboxSummary_IndexedModeAvoidsQueueScans(t *testing.T) {
+	t.Setenv("OUTBOX_SUMMARY_LEGACY_SCANS", "")
+	outboxIdemMu.Lock()
+	outboxIdemAt = time.Time{}
+	outboxIdemMu.Unlock()
+	db, mock := newOutboxMockDB(t)
+
+	mock.ExpectQuery(`WHERE status IN \('queued','sending','submitting','claimed','failed_retryable'\) GROUP BY status`).
+		WillReturnRows(sqlmock.NewRows([]string{"status", "count"}).AddRow("queued", 120).AddRow("submitting", 3))
+	mock.ExpectQuery(`FROM pg_stats s`).
+		WillReturnRows(sqlmock.NewRows([]string{"vals", "freqs", "reltuples"}).
+			AddRow("{accepted,queued,cancelled}", "{0.9,0.05,0.01}", float64(1000000)))
+	mock.ExpectQuery(`status = 'queued'`).WillReturnRows(sqlmock.NewRows([]string{"sec"}).AddRow(int64(42)))
+	mock.ExpectQuery(`status = 'sending' AND locked_at IS NOT NULL`).WillReturnRows(sqlmock.NewRows([]string{"sec"}).AddRow(int64(0)))
+	mock.ExpectQuery(`status = 'submitting' AND locked_at IS NOT NULL`).WillReturnRows(sqlmock.NewRows([]string{"sec"}).AddRow(int64(7)))
+	mock.ExpectQuery(`FROM pg_class WHERE relname = 'uq_mcq_idempotency_key'`).WillReturnRows(sqlmock.NewRows([]string{"c"}).AddRow(int64(900)))
+	mock.ExpectQuery(`FROM pg_class WHERE relname = 'mailing_campaign_queue'`).WillReturnRows(sqlmock.NewRows([]string{"c"}).AddRow(int64(1000)))
+	mock.ExpectQuery(`FROM mailing_message_log\s+WHERE sent_at > NOW\(\) - INTERVAL '5 minutes'`).
+		WillReturnRows(sqlmock.NewRows([]string{"c"}).AddRow(int64(18)))
+	mock.ExpectQuery(`last_attempt_at > NOW\(\) - INTERVAL '5 minutes'`).WillReturnRows(sqlmock.NewRows([]string{"c"}).AddRow(int64(1)))
+
+	cache := &OutboxSummaryCache{}
+	refreshOutboxSummary(context.Background(), db, cache)
+	snap, ok := cache.Snapshot()
+	require.True(t, ok)
+	require.Equal(t, "indexed", snap.Source)
+	require.Equal(t, 120, snap.DepthByStatus["queued"], "exact live count must not be overwritten by the estimate")
+	require.Equal(t, 3, snap.DepthByStatus["submitting"])
+	require.Equal(t, 900000, snap.DepthByStatus["accepted"])
+	require.Equal(t, 10000, snap.DepthByStatus["cancelled"])
+	require.Equal(t, []string{"accepted", "cancelled"}, snap.DepthEstimatedStatuses)
+	require.Equal(t, int64(900), snap.IdempotencyKeyedRows)
+	require.Equal(t, int64(100), snap.IdempotencyNullRows)
+	require.Equal(t, int64(-1), snap.Last5MinInserted)
+	require.Equal(t, int64(18), snap.Last5MinSent)
+	require.Equal(t, int64(1), snap.Last5MinFailed)
+	// sqlmock fails any statement that was not expected — in particular the
+	// legacy GROUP BY / idempotency / created_at / sent_at queue scans.
+	require.NoError(t, mock.ExpectationsWereMet())
 }

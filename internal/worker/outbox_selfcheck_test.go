@@ -20,6 +20,7 @@ package worker
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -666,7 +667,7 @@ func TestSelfCheckSendLivenessSnapshot(t *testing.T) {
 
 // reBacklogProgress matches the progress probe checkQueuedBacklog runs only
 // after a depth breach (AP-DC737776).
-const reBacklogProgress = `SELECT EXISTS[\s\S]*b\.sent_at > NOW\(\)`
+const reBacklogProgress = `SELECT EXISTS[\s\S]*FROM mailing_message_log m\s+WHERE m\.sent_at > NOW\(\)`
 
 func runBacklogBreach(t *testing.T, progress func(sqlmock.Sqlmock)) []capturedSMS {
 	t.Helper()
@@ -757,7 +758,7 @@ func TestSelfCheck_QueuedBacklogProgressSuccessResetsErrors(t *testing.T) {
 
 // reOldestProgress matches the progress probe checkOldestQueuedStuck runs only
 // after an age breach (AP-04808EED).
-const reOldestProgress = `SELECT EXISTS[\s\S]*s\.sent_at > NOW\(\)`
+const reOldestProgress = `SELECT EXISTS[\s\S]*FROM mailing_message_log m[\s\S]*m\.sent_at > NOW\(\)`
 
 // TestSelfCheck_OldestQueuedStalledHeadPages — an aged head row whose campaign
 // has sent nothing in the progress window is a stuck head: it must page.
@@ -851,4 +852,33 @@ func TestSelfCheck_OldestQueuedProgressSuccessResetsErrors(t *testing.T) {
 	})
 	require.Empty(t, got)
 	require.Equal(t, 0, sc.oldestProgressErrs)
+}
+
+// The progress probes must not read the queue's unindexed sent_at: the
+// fleet-wide one touches only mailing_message_log; the per-campaign one uses
+// the queue solely to find the oldest queued row's campaign.
+func TestSelfCheck_ProgressProbesReadMessageLogByDefault(t *testing.T) {
+	t.Setenv("OUTBOX_SELFCHECK_QUEUE_PROGRESS_PROBE", "")
+	b := backlogProgressSQL()
+	if strings.Contains(b, "mailing_campaign_queue") || !strings.Contains(b, "FROM mailing_message_log m") {
+		t.Fatalf("backlog probe must read message_log only:\n%s", b)
+	}
+	o := oldestQueuedProgressSQL()
+	if strings.Contains(o, "s.sent_at") || !strings.Contains(o, "FROM mailing_message_log m") ||
+		!strings.Contains(o, "m.sent_at > NOW() - $1::interval") || !strings.Contains(o, "q.status = 'queued'") {
+		t.Fatalf("oldest-queued probe shape:\n%s", o)
+	}
+}
+
+// Kill switch restores the original queue reads byte-for-byte in shape.
+func TestSelfCheck_ProgressProbesLegacySwitch(t *testing.T) {
+	t.Setenv("OUTBOX_SELFCHECK_QUEUE_PROGRESS_PROBE", "true")
+	b := backlogProgressSQL()
+	if !strings.Contains(b, "FROM mailing_campaign_queue b") || !strings.Contains(b, "b.sent_at > NOW() - $1::interval") || strings.Contains(b, "mailing_message_log") {
+		t.Fatalf("legacy backlog probe:\n%s", b)
+	}
+	o := oldestQueuedProgressSQL()
+	if !strings.Contains(o, "FROM mailing_campaign_queue s") || !strings.Contains(o, "s.sent_at > NOW() - $1::interval") || strings.Contains(o, "mailing_message_log") {
+		t.Fatalf("legacy oldest-queued probe:\n%s", o)
+	}
 }

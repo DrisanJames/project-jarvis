@@ -841,12 +841,7 @@ func (c *OutboxSelfCheck) checkQueuedBacklog(ctx context.Context) selfCheckCount
 	// backlogProgressErrPageAfter consecutive ticks (AP-2D0D2BA2).
 	var draining bool
 	derr := c.runWithTimeout(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		return tx.QueryRowContext(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM mailing_campaign_queue b
-			WHERE b.sent_at > NOW() - $1::interval
-		)
-	`, oldestQueuedProgressWindow).Scan(&draining)
+		return tx.QueryRowContext(ctx, backlogProgressSQL(), oldestQueuedProgressWindow).Scan(&draining)
 	})
 	if derr != nil {
 		n := c.incBacklogProgressErrs()
@@ -865,6 +860,67 @@ func (c *OutboxSelfCheck) checkQueuedBacklog(ctx context.Context) selfCheckCount
 	)
 	c.maybeAlert(ctx, invQueuedBacklog, msg)
 	return selfCheckCount{value: count}
+}
+
+// selfCheckLegacyQueueProgress restores the progress probes that read
+// mailing_campaign_queue.sent_at. That column has no index, so "did anything
+// send in the last 15 minutes" walked the queue heap (pg_stat_statements
+// 2026-12-01: 23 s mean and 112M blocks read for the backlog probe; 7.6 s mean
+// for the per-campaign one) — and it ran exactly when the queue was deepest.
+//
+// Default: read mailing_message_log, which the send worker writes once per
+// handoff to a transport (markSent) and which is indexed on sent_at and on
+// campaign_id. It is the same source sampleSendThroughput publishes as
+// send_liveness.sent_last_15m. One difference: click-drip sends also write
+// message_log rows, so the fleet-wide probe reads "some mail left in the
+// window", not strictly "a queue row was sent"; the send-rate-floor check
+// covers a deep queue with a collapsed rate.
+// OUTBOX_SELFCHECK_QUEUE_PROGRESS_PROBE=true restores the queue reads.
+func selfCheckLegacyQueueProgress() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("OUTBOX_SELFCHECK_QUEUE_PROGRESS_PROBE")), "true")
+}
+
+func backlogProgressSQL() string {
+	if selfCheckLegacyQueueProgress() {
+		return `
+		SELECT EXISTS (
+			SELECT 1 FROM mailing_campaign_queue b
+			WHERE b.sent_at > NOW() - $1::interval
+		)
+	`
+	}
+	return `
+		SELECT EXISTS (
+			SELECT 1 FROM mailing_message_log m
+			WHERE m.sent_at > NOW() - $1::interval
+		)
+	`
+}
+
+func oldestQueuedProgressSQL() string {
+	oldestCampaign := `(
+				SELECT q.campaign_id FROM mailing_campaign_queue q
+				WHERE q.status = 'queued'
+				  AND q.scheduled_at IS NOT NULL` + liveQueuedClause + `
+				ORDER BY q.scheduled_at ASC
+				LIMIT 1
+			)`
+	if selfCheckLegacyQueueProgress() {
+		return `
+		SELECT EXISTS (
+			SELECT 1 FROM mailing_campaign_queue s
+			WHERE s.campaign_id = ` + oldestCampaign + `
+			  AND s.sent_at > NOW() - $1::interval
+		)
+	`
+	}
+	return `
+		SELECT EXISTS (
+			SELECT 1 FROM mailing_message_log m
+			WHERE m.campaign_id = ` + oldestCampaign + `
+			  AND m.sent_at > NOW() - $1::interval
+		)
+	`
 }
 
 func (c *OutboxSelfCheck) incBacklogProgressErrs() int {
@@ -924,19 +980,7 @@ func (c *OutboxSelfCheck) checkOldestQueuedStuck(ctx context.Context) {
 	// a query error pages only after backlogProgressErrPageAfter consecutive ticks.
 	var draining bool
 	err = c.runWithTimeout(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		return tx.QueryRowContext(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM mailing_campaign_queue s
-			WHERE s.campaign_id = (
-				SELECT q.campaign_id FROM mailing_campaign_queue q
-				WHERE q.status = 'queued'
-				  AND q.scheduled_at IS NOT NULL`+liveQueuedClause+`
-				ORDER BY q.scheduled_at ASC
-				LIMIT 1
-			)
-			  AND s.sent_at > NOW() - $1::interval
-		)
-	`, oldestQueuedProgressWindow).Scan(&draining)
+		return tx.QueryRowContext(ctx, oldestQueuedProgressSQL(), oldestQueuedProgressWindow).Scan(&draining)
 	})
 	if err != nil {
 		// One statement timeout under DB load is not a stuck head (11-29 12:25Z:

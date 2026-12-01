@@ -6,9 +6,13 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"os"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/lib/pq"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -29,7 +33,37 @@ type OutboxSummaryResponse struct {
 	Last5MinInserted        int64          `json:"last_5min_inserted"`
 	Last5MinSent            int64          `json:"last_5min_sent"`
 	Last5MinFailed          int64          `json:"last_5min_failed"`
+	// DepthEstimatedStatuses names the depth_by_status keys that are planner
+	// estimates (pg_stats), not exact counts. Empty in legacy-scan mode.
+	DepthEstimatedStatuses []string `json:"depth_estimated_statuses,omitempty"`
+	// Source says how this snapshot was measured: "indexed" (default: no
+	// full-queue scans) or "queue_scan" (OUTBOX_SUMMARY_LEGACY_SCANS=true).
+	Source string `json:"source,omitempty"`
 }
+
+// outboxSummaryLegacyScans restores the original probes. They scan the whole
+// queue table (GROUP BY status, COUNT by idempotency_key, created_at / sent_at
+// windows with no supporting index — ~97M rows / 150 GB on 2026-12-01), run
+// into the 20 s client timeout and are cancelled, so they cost disk reads every
+// 5 minutes and publish zeros (none of them has a pg_stat_statements entry,
+// which records only completed statements).
+//
+// Default (indexed) mode:
+//   - depth_by_status: exact for the live statuses (index range on status),
+//     planner estimates for the terminal ones (listed in
+//     depth_estimated_statuses);
+//   - idempotency_*: catalog row estimates (pg_class.reltuples of the table and
+//     of the partial unique index on idempotency_key);
+//   - last_5min_sent: mailing_message_log (idx_message_log_sent) — every
+//     handoff to a transport, which also includes click-drip sends;
+//   - last_5min_inserted: -1 = not measured (no index on queue.created_at).
+func outboxSummaryLegacyScans() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("OUTBOX_SUMMARY_LEGACY_SCANS")), "true")
+}
+
+// outboxLiveStatuses are the non-terminal queue states; each is a small index
+// range on idx_queue_status.
+const outboxLiveStatusList = `'queued','sending','submitting','claimed','failed_retryable'`
 
 // VersionOutboxSummary is bumped on every behavior change. Operators can match
 // this against deploy logs to confirm the handler they're hitting is the one
@@ -167,10 +201,22 @@ func refreshOutboxSummary(ctx context.Context, db *sql.DB, cache *OutboxSummaryC
 		DepthByStatus: map[string]int{},
 	}
 
-	if depth, err := queryDepthByStatus(ctx, db); err == nil {
-		resp.DepthByStatus = depth
+	legacy := outboxSummaryLegacyScans()
+	if legacy {
+		resp.Source = "queue_scan"
+		if depth, err := queryDepthByStatus(ctx, db); err == nil {
+			resp.DepthByStatus = depth
+		} else {
+			log.Printf("[OutboxSummary] depth query failed: %v", err)
+		}
 	} else {
-		log.Printf("[OutboxSummary] depth query failed: %v", err)
+		resp.Source = "indexed"
+		if depth, err := queryLiveDepthByStatus(ctx, db); err == nil {
+			resp.DepthByStatus = depth
+		} else {
+			log.Printf("[OutboxSummary] live depth query failed: %v", err)
+		}
+		resp.DepthEstimatedStatuses = addEstimatedDepth(ctx, db, resp.DepthByStatus)
 	}
 
 	resp.OldestQueuedSeconds = queryOldest(ctx, db,
@@ -189,20 +235,38 @@ func refreshOutboxSummary(ctx context.Context, db *sql.DB, cache *OutboxSummaryC
 		resp.IdempotencyKeyedRows = prev.IdempotencyKeyedRows
 		resp.IdempotencyNullRows = prev.IdempotencyNullRows
 	} else {
-		resp.IdempotencyKeyedRows = queryInt64(ctx, db,
-			`SELECT COUNT(*)::bigint FROM mailing_campaign_queue WHERE idempotency_key IS NOT NULL`)
-		resp.IdempotencyNullRows = queryInt64(ctx, db,
-			`SELECT COUNT(*)::bigint FROM mailing_campaign_queue WHERE idempotency_key IS NULL`)
+		if legacy {
+			resp.IdempotencyKeyedRows = queryInt64(ctx, db,
+				`SELECT COUNT(*)::bigint FROM mailing_campaign_queue WHERE idempotency_key IS NOT NULL`)
+			resp.IdempotencyNullRows = queryInt64(ctx, db,
+				`SELECT COUNT(*)::bigint FROM mailing_campaign_queue WHERE idempotency_key IS NULL`)
+		} else {
+			keyed := queryInt64(ctx, db,
+				`SELECT GREATEST(COALESCE((SELECT reltuples FROM pg_class WHERE relname = 'uq_mcq_idempotency_key' AND relkind = 'i'), 0), 0)::bigint`)
+			total := queryInt64(ctx, db,
+				`SELECT GREATEST(COALESCE((SELECT reltuples FROM pg_class WHERE relname = 'mailing_campaign_queue' AND relkind = 'r'), 0), 0)::bigint`)
+			resp.IdempotencyKeyedRows = keyed
+			if total > keyed {
+				resp.IdempotencyNullRows = total - keyed
+			}
+		}
 		outboxIdemAt = time.Now()
 	}
 	outboxIdemMu.Unlock()
 
-	resp.Last5MinInserted = queryInt64(ctx, db,
-		`SELECT COUNT(*)::bigint FROM mailing_campaign_queue
-		 WHERE created_at > NOW() - INTERVAL '5 minutes'`)
-	resp.Last5MinSent = queryInt64(ctx, db,
-		`SELECT COUNT(*)::bigint FROM mailing_campaign_queue
-		 WHERE sent_at > NOW() - INTERVAL '5 minutes'`)
+	if legacy {
+		resp.Last5MinInserted = queryInt64(ctx, db,
+			`SELECT COUNT(*)::bigint FROM mailing_campaign_queue
+			 WHERE created_at > NOW() - INTERVAL '5 minutes'`)
+		resp.Last5MinSent = queryInt64(ctx, db,
+			`SELECT COUNT(*)::bigint FROM mailing_campaign_queue
+			 WHERE sent_at > NOW() - INTERVAL '5 minutes'`)
+	} else {
+		resp.Last5MinInserted = -1 // not measured: no index on queue.created_at
+		resp.Last5MinSent = queryInt64(ctx, db,
+			`SELECT COUNT(*)::bigint FROM mailing_message_log
+			 WHERE sent_at > NOW() - INTERVAL '5 minutes'`)
+	}
 	resp.Last5MinFailed = queryInt64(ctx, db,
 		`SELECT COUNT(*)::bigint FROM mailing_campaign_queue
 		 WHERE last_attempt_at > NOW() - INTERVAL '5 minutes'
@@ -233,6 +297,69 @@ func queryDepthByStatus(ctx context.Context, db *sql.DB) (map[string]int, error)
 		out[status] = count
 	}
 	return out, rows.Err()
+}
+
+// queryLiveDepthByStatus counts the non-terminal statuses exactly. Literal
+// status values let the planner see they are rare and use the status index.
+func queryLiveDepthByStatus(ctx context.Context, db *sql.DB) (map[string]int, error) {
+	queryCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	rows, err := db.QueryContext(queryCtx, `
+		SELECT status, COUNT(*)::int FROM mailing_campaign_queue
+		WHERE status IN (`+outboxLiveStatusList+`) GROUP BY status
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var status string
+		var count int
+		if err := rows.Scan(&status, &count); err != nil {
+			return nil, err
+		}
+		out[status] = count
+	}
+	return out, rows.Err()
+}
+
+// addEstimatedDepth fills the statuses that were not counted exactly from the
+// planner's statistics (catalog only) and returns their names. Failure leaves
+// depth untouched.
+func addEstimatedDepth(ctx context.Context, db *sql.DB, depth map[string]int) []string {
+	queryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var vals []string
+	var freqs []float64
+	var reltuples float64
+	err := db.QueryRowContext(queryCtx, `
+		SELECT s.most_common_vals::text::text[], s.most_common_freqs::float8[], GREATEST(c.reltuples, 0)::float8
+		FROM pg_stats s
+		JOIN pg_class c ON c.relname = s.tablename AND c.relkind = 'r'
+		WHERE s.schemaname = 'public' AND s.tablename = 'mailing_campaign_queue' AND s.attname = 'status'
+	`).Scan(pq.Array(&vals), pq.Array(&freqs), &reltuples)
+	if err != nil {
+		log.Printf("[OutboxSummary] depth estimate unavailable: %v", err)
+		return nil
+	}
+	live := map[string]bool{}
+	for _, st := range strings.Split(strings.ReplaceAll(outboxLiveStatusList, "'", ""), ",") {
+		live[st] = true
+	}
+	var estimated []string
+	for i, st := range vals {
+		if i >= len(freqs) || live[st] {
+			continue
+		}
+		if _, exact := depth[st]; exact {
+			continue
+		}
+		depth[st] = int(freqs[i] * reltuples)
+		estimated = append(estimated, st)
+	}
+	sort.Strings(estimated)
+	return estimated
 }
 
 // queryOldest and queryInt64 are tiny helpers so the refresh function reads
