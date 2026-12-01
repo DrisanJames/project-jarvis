@@ -494,10 +494,17 @@ func registerSESBatcher(b *sesEngagementBatcher) {
 // ShutdownSESEngagement flushes pending counter deltas. Must run BEFORE the
 // process exits or the last interval's increments are lost (recoverable from
 // mailing_tracking_events, but only by an explicit recount).
+//
+// It UNREGISTERS the batcher first (under the write lock, so every in-flight
+// TrackingEngagementSink fold has finished): an open/click that arrives after
+// this point — the SQS consumer's last batch, a pixel hit while the HTTP
+// server is still up — finds no batcher and takes the legacy per-event
+// statements instead of folding into a batcher that is no longer flushing.
 func ShutdownSESEngagement() {
-	sesBatcherMu.RLock()
+	sesBatcherMu.Lock()
 	b := globalSESBatcher
-	sesBatcherMu.RUnlock()
+	globalSESBatcher = nil
+	sesBatcherMu.Unlock()
 	if b == nil {
 		return
 	}

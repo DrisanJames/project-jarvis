@@ -76,3 +76,33 @@ func TestTrackingEngagementSink_DeclinesWhenOffOrAbsent(t *testing.T) {
 		t.Fatal("folded with no batcher running")
 	}
 }
+
+// B1 shutdown: ShutdownSESEngagement unregisters the batcher before its final
+// drain, so a tracked open arriving afterwards (the SQS consumer's last batch,
+// a pixel hit while HTTP is still up) declines and is written per event —
+// it is never folded into a batcher that has stopped flushing.
+func TestTrackingEngagementSink_DeclinesAfterShutdown(t *testing.T) {
+	b, mock := newBatcherForTest(t)
+	go b.run() // interval 1h: only the shutdown drain flushes
+	withGlobalBatcher(t, b)
+	t.Setenv("TRACKING_ENGAGEMENT_BATCH_DISABLED", "")
+	camp, sub := uuid.New(), uuid.New()
+
+	// Negative control: while registered, the open folds.
+	if !(TrackingEngagementSink{}).FoldOpen(camp, sub, time.Now()) {
+		t.Fatal("open not folded while the batcher is registered")
+	}
+	mock.ExpectExec("UPDATE mailing_campaigns c SET").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE mailing_subscribers s SET").WillReturnResult(sqlmock.NewResult(0, 1))
+	ShutdownSESEngagement()
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("final drain did not write the folded open: %v", err)
+	}
+
+	if (TrackingEngagementSink{}).FoldOpen(camp, sub, time.Now()) || (TrackingEngagementSink{}).FoldClick(camp, sub, time.Now()) {
+		t.Fatal("folded into a batcher that was already shut down — that open/click would be lost")
+	}
+	if c, s := b.pending(); c != 0 || s != 0 {
+		t.Fatalf("%d/%d deltas stranded in the stopped batcher", c, s)
+	}
+}

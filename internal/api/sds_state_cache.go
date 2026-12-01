@@ -43,7 +43,13 @@ import (
 //     (index idx_sds_domain_last_mailed, a few thousand rows) and those rows
 //     override the snapshot. If the delta fails the caller falls back to a
 //     full uncached load. So the frequency rules see what an uncached load
-//     would see.
+//     would see. This relies on every writer stamping last_mailed_at with
+//     the writing statement's NOW() (UpsertSDSSend, and the send-effects
+//     write-behind's batched upsert — worker/send_effects_batcher.go, pinned
+//     by TestSendEffects_SDSRulesMatchPerMessageStatement): a row is then
+//     committed within its statement timeout (25 s) of the value it carries,
+//     inside sdsDeltaMargin. Stamping the earlier SEND time instead would let
+//     a late-landing row fall below the delta's lower bound.
 //   - state (engaged/probe/cold/suppressed) and last_open_at/last_click_at can
 //     be up to one TTL old for rows that were not mailed in between. Effects:
 //     a recipient who became cold/suppressed in the last ≤10 min may still be

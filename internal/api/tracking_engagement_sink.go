@@ -33,36 +33,42 @@ import (
 // be wired before the SES handler (which owns the batcher) is constructed.
 type TrackingEngagementSink struct{}
 
-func trackingEngagementBatcher() *sesEngagementBatcher {
-	if strings.EqualFold(strings.TrimSpace(os.Getenv("TRACKING_ENGAGEMENT_BATCH_DISABLED")), "true") {
-		return nil
+func trackingEngagementDisabled() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("TRACKING_ENGAGEMENT_BATCH_DISABLED")), "true")
+}
+
+// foldTracking runs fold against the registered batcher while holding the
+// registry read lock, so ShutdownSESEngagement (which unregisters under the
+// write lock before draining) can never drain while a fold is half-applied,
+// and no fold can land in a batcher after its final drain. Returns false
+// (caller writes per event) when there is no batcher.
+func foldTracking(fold func(b *sesEngagementBatcher)) bool {
+	if trackingEngagementDisabled() {
+		return false
 	}
 	sesBatcherMu.RLock()
-	b := globalSESBatcher
-	sesBatcherMu.RUnlock()
-	return b
+	defer sesBatcherMu.RUnlock()
+	if globalSESBatcher == nil {
+		return false
+	}
+	fold(globalSESBatcher)
+	return true
 }
 
 // FoldOpen folds one open: campaign open_count +1, subscriber total_opens +1,
 // last_open_at, engagement_score. Returns false when nothing was folded.
 func (TrackingEngagementSink) FoldOpen(campaignID, subscriberID uuid.UUID, at time.Time) bool {
-	b := trackingEngagementBatcher()
-	if b == nil {
-		return false
-	}
-	b.addCampaign(campaignID, func(d *campaignDelta) { d.opens++ })
-	b.addSubscriber(subscriberID, 1, 0, at)
-	return true
+	return foldTracking(func(b *sesEngagementBatcher) {
+		b.addCampaign(campaignID, func(d *campaignDelta) { d.opens++ })
+		b.addSubscriber(subscriberID, 1, 0, at)
+	})
 }
 
 // FoldClick folds one click: campaign click_count +1, subscriber total_clicks
 // +1, last_click_at, engagement_score. Returns false when nothing was folded.
 func (TrackingEngagementSink) FoldClick(campaignID, subscriberID uuid.UUID, at time.Time) bool {
-	b := trackingEngagementBatcher()
-	if b == nil {
-		return false
-	}
-	b.addCampaign(campaignID, func(d *campaignDelta) { d.clicks++ })
-	b.addSubscriber(subscriberID, 0, 1, at)
-	return true
+	return foldTracking(func(b *sesEngagementBatcher) {
+		b.addCampaign(campaignID, func(d *campaignDelta) { d.clicks++ })
+		b.addSubscriber(subscriberID, 0, 1, at)
+	})
 }
