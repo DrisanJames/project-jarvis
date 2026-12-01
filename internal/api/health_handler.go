@@ -119,6 +119,8 @@ func (hc *HealthChecker) HandleHealth(w http.ResponseWriter, r *http.Request) {
 		// Counter batching — fold_ratio is how many hot-row lock acquisitions
 		// were collapsed into one write.
 		"ses_engagement": CurrentSESEngagementStatus(),
+		// Audience finalizer per-domain subscriber-state cache (in-memory).
+		"sds_state_cache": CurrentSDSStateCacheStatus(),
 		// Send liveness (REQ-087). Published by the OutboxSelfCheck tick every
 		// 5 min; read lock-free here so /health stays a no-DB fast path. The
 		// SK-4 signature is unlanded_recipients > 0 with sent_last_15m == 0.

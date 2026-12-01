@@ -964,11 +964,13 @@ func planPMTAAudience(
 	sdsFilterOn := sdsFilterEnabled() && strings.TrimSpace(input.SendingDomain) != ""
 	// The touch policy reads last_mailed_at from this map and binds even when
 	// the SA-2 kill switch is on, so force the load when a policy exists.
-	sdsState := loadSDSStateForDomain(ctx, db, input.SendingDomain, len(touchPolicy) > 0)
+	// Served from the per-domain cache (sds_state_cache.go): one load per
+	// domain per TTL, last_mailed_at topped up on every hit.
+	sdsState := loadSDSStateView(ctx, db, input.SendingDomain, len(touchPolicy) > 0)
 	crossEngagedIDs := loadCrossEngagedSet(ctx, db)
 	if sdsFilterOn {
 		log.Printf("[finalizer/sds] domain=%q loaded sds_state_rows=%d cross_engaged=%d in %v",
-			input.SendingDomain, len(sdsState), len(crossEngagedIDs), time.Since(planStart))
+			input.SendingDomain, sdsState.size(), len(crossEngagedIDs), time.Since(planStart))
 	}
 	// Per-finalize observability counters. These count the gross effect
 	// of the SDS filter across all qualifyEmail invocations; the totals
@@ -1172,7 +1174,7 @@ func planPMTAAudience(
 		var sdsRowVal sdsRow
 		var sdsRowFound bool
 		if sdsFilterOn {
-			sdsRowVal, sdsRowFound = sdsState[subID]
+			sdsRowVal, sdsRowFound = sdsState.get(subID)
 			if sdsRowFound {
 				switch sdsRowVal.state {
 				case "cold", "suppressed":
@@ -1198,7 +1200,7 @@ func planPMTAAudience(
 		// list path; the board's engaged tiers are segment-sourced and would
 		// otherwise never see the cap.
 		if gap, capped := touchPolicy[isp]; capped {
-			if row, ok := sdsState[subID]; ok && row.lastMailedAt.Valid &&
+			if row, ok := sdsState.get(subID); ok && row.lastMailedAt.Valid &&
 				time.Since(row.lastMailedAt.Time) < time.Duration(gap)*time.Hour {
 				touchPolicyFiltered++
 				return deny("touch_policy_" + isp)
