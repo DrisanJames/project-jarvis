@@ -1155,7 +1155,7 @@ func planPMTAAudience(
 		if len(exclusionIDs) > 0 && suppMatcher.IsSuppressedMD5(md5Hex, exclusionIDs) {
 			return deny("exclusion_list")
 		}
-		if exclusionSegEmails[emailLower] {
+		if exclusionSegEmails.Has(emailLower) {
 			return deny("excluded_segment")
 		}
 		if sourceType == "list" && len(recentlyMailed) > 0 && recentlyMailed[emailLower] {
@@ -2114,8 +2114,8 @@ func planPMTAAudience(
 	}, nil
 }
 
-func loadExclusionSegmentEmails(ctx context.Context, db dbQuerier, segmentIDs []string) (map[string]bool, []pmtaPlanWarning, error) {
-	emails := make(map[string]bool)
+func loadExclusionSegmentEmails(ctx context.Context, db dbQuerier, segmentIDs []string) (*emailHashSet, []pmtaPlanWarning, error) {
+	emails := &emailHashSet{}
 	var warnings []pmtaPlanWarning
 	for _, segmentID := range segmentIDs {
 		segStart := time.Now()
@@ -2133,7 +2133,9 @@ func loadExclusionSegmentEmails(ctx context.Context, db dbQuerier, segmentIDs []
 		for rows.Next() {
 			var email string
 			if rows.Scan(&email) == nil {
-				emails[strings.ToLower(strings.TrimSpace(email))] = true
+				if n := normaliseExclusionEmail(email); n != "" {
+					emails.add(n)
+				}
 				matCount++
 			}
 		}
@@ -2168,6 +2170,7 @@ func loadExclusionSegmentEmails(ctx context.Context, db dbQuerier, segmentIDs []
 		log.Printf("[loadExclusionSegmentEmails] segment %s: %d emails from materialized cache in %v",
 			safePrefix(segmentID, 12), matCount, time.Since(segStart))
 	}
+	emails.freeze()
 	return emails, warnings, nil
 }
 
