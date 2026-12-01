@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"sync"
 	"time"
 )
 
@@ -55,6 +56,9 @@ var partitionedEventTables = []string{
 // long deploy freeze still cannot reach the edge.
 const monthsAhead = 3
 
+// partitionRetryBackoff is the wait before attempt n+1 (× n). A var for tests.
+var partitionRetryBackoff = 2 * time.Second
+
 func NewPartitionManager(db *sql.DB) *PartitionManager {
 	return &PartitionManager{db: db, healthy: true}
 }
@@ -86,10 +90,89 @@ func (pm *PartitionManager) Stop() {
 func (pm *PartitionManager) IsHealthy() bool      { return pm.healthy }
 func (pm *PartitionManager) LastRunAt() time.Time { return pm.lastRunAt }
 
+// partitionMonths is the UTC month starts EnsurePartitions keeps provisioned:
+// the current month and the next monthsAhead. Anchored on the 1st, so the
+// month arithmetic cannot skip a month from a 29th–31st (pinned for every day
+// of a leap and a non-leap year by TestPartitionMonths_EveryDayContiguous).
+func partitionMonths(now time.Time) []time.Time {
+	base := now.UTC()
+	first := time.Date(base.Year(), base.Month(), 1, 0, 0, 0, 0, time.UTC)
+	out := make([]time.Time, 0, monthsAhead+1)
+	for i := 0; i <= monthsAhead; i++ {
+		out = append(out, first.AddDate(0, i, 0))
+	}
+	return out
+}
+
+func partitionChildName(table string, start time.Time) string {
+	return fmt.Sprintf("%s_%04d_%02d", table, start.Year(), int(start.Month()))
+}
+
+// partitionDDL creates the month WITHOUT taking ACCESS EXCLUSIVE on the parent.
+//
+// Root cause of the missing mailing_tracking_events_2027_02 (2026-12-01):
+// `CREATE TABLE … PARTITION OF parent` takes ACCESS EXCLUSIVE on the parent.
+// mailing_tracking_events is never idle (inserts every millisecond, analytic
+// reads of tens of seconds), so the CREATE queued behind a long reader, held
+// every insert behind it in the lock queue, and was cancelled by the 30 s
+// connection statement_timeout — on every attempt for that month, while the
+// idle mailing_custom_events got its 2027_02 in the same loop. Month
+// arithmetic was never the cause.
+//
+// Now: build the empty child on its own (LIKE parent — columns, defaults,
+// CHECKs; no indexes, which ATTACH clones from the parent's partitioned
+// indexes exactly as PARTITION OF does), then ATTACH PARTITION, which takes
+// only SHARE UPDATE EXCLUSIVE on the parent and does not block inserts or
+// reads. lock_timeout keeps any wait short and the attempt is retried.
+func partitionDDL(table, child string, start, end time.Time) []string {
+	return []string{
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (LIKE %s INCLUDING ALL EXCLUDING INDEXES EXCLUDING STATISTICS)`, child, table),
+		fmt.Sprintf(`ALTER TABLE %s ATTACH PARTITION %s FOR VALUES FROM ('%s') TO ('%s')`,
+			table, child, start.Format("2006-01-02 15:04:05-07"), end.Format("2006-01-02 15:04:05-07")),
+	}
+}
+
+// createPartition runs partitionDDL on one dedicated connection under a short
+// lock_timeout, retrying. Re-runnable: an unattached child left by a failed
+// ATTACH is picked up by CREATE … IF NOT EXISTS and attached next attempt.
+func createPartition(ctx context.Context, db *sql.DB, table, child string, start, end time.Time) error {
+	var err error
+	for attempt := 1; attempt <= 3; attempt++ {
+		err = func() error {
+			conn, cerr := db.Conn(ctx)
+			if cerr != nil {
+				return cerr
+			}
+			defer conn.Close()
+			if _, e := conn.ExecContext(ctx, `SET lock_timeout = '5s'`); e != nil {
+				return e
+			}
+			defer conn.ExecContext(context.Background(), `RESET lock_timeout`)
+			for _, stmt := range partitionDDL(table, child, start, end) {
+				if _, e := conn.ExecContext(ctx, stmt); e != nil {
+					return e
+				}
+			}
+			return nil
+		}()
+		if err == nil || ctx.Err() != nil {
+			return err
+		}
+		log.Printf("[PartitionManager] %s: attempt %d failed: %v", child, attempt, err)
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(time.Duration(attempt) * partitionRetryBackoff):
+		}
+	}
+	return err
+}
+
 // EnsurePartitions provisions the current month plus monthsAhead for every
-// table in partitionedEventTables. Idempotent: months that already have a
-// partition are skipped, so a steady-state run is a handful of catalog reads
-// and no DDL at all. Safe to call from boot and from the daily ticker.
+// table in partitionedEventTables, then re-checks and publishes any month
+// still missing (/health event_partitions; boot logs it CRITICAL).
+// Idempotent: months that already have a partition are skipped, so a
+// steady-state run is a handful of catalog reads and no DDL at all.
 //
 // Returns the number of partitions actually created and the first error, if
 // any. A partial failure does not stop the remaining tables — one table's
@@ -97,16 +180,12 @@ func (pm *PartitionManager) LastRunAt() time.Time { return pm.lastRunAt }
 func EnsurePartitions(ctx context.Context, db *sql.DB) (int, error) {
 	created := 0
 	var firstErr error
-
-	// Anchor on UTC: every partition bound in this schema is UTC-based, and a
-	// local-time anchor near month end would compute the wrong month.
-	base := time.Now().UTC()
+	months := partitionMonths(time.Now())
 
 	for _, table := range partitionedEventTables {
-		for i := 0; i <= monthsAhead; i++ {
-			start := time.Date(base.Year(), base.Month(), 1, 0, 0, 0, 0, time.UTC).AddDate(0, i, 0)
+		for _, start := range months {
 			end := start.AddDate(0, 1, 0)
-			child := fmt.Sprintf("%s_%04d_%02d", table, start.Year(), int(start.Month()))
+			child := partitionChildName(table, start)
 
 			exists, err := partitionExists(ctx, db, table, child)
 			if err != nil {
@@ -119,17 +198,9 @@ func EnsurePartitions(ctx context.Context, db *sql.DB) (int, error) {
 			if exists {
 				continue
 			}
-
 			// Identifiers come from a compile-time table list and integer date
-			// parts, so there is no injectable surface; Postgres does not
-			// accept parameters for DDL identifiers.
-			stmt := fmt.Sprintf(
-				`CREATE TABLE IF NOT EXISTS %s PARTITION OF %s FOR VALUES FROM ('%s') TO ('%s')`,
-				child, table,
-				start.Format("2006-01-02 15:04:05-07"),
-				end.Format("2006-01-02 15:04:05-07"),
-			)
-			if _, err := db.ExecContext(ctx, stmt); err != nil {
+			// parts, so there is no injectable surface.
+			if err := createPartition(ctx, db, table, child, start, end); err != nil {
 				log.Printf("[PartitionManager] CRITICAL: could not create %s: %v", child, err)
 				if firstErr == nil {
 					firstErr = err
@@ -141,7 +212,67 @@ func EnsurePartitions(ctx context.Context, db *sql.DB) (int, error) {
 				start.Format("2006-01-02"), end.Format("2006-01-02"))
 		}
 	}
+
+	missing, gerr := PartitionGaps(ctx, db, months)
+	publishPartitionStatus(missing, gerr)
+	if gerr == nil && len(missing) > 0 {
+		log.Printf("[PartitionManager] CRITICAL: event partitions MISSING within the next %d months: %v — inserts for those months will fail", monthsAhead, missing)
+		if firstErr == nil {
+			firstErr = fmt.Errorf("missing partitions: %v", missing)
+		}
+	}
 	return created, firstErr
+}
+
+// PartitionGaps lists the partitions missing for the given months.
+func PartitionGaps(ctx context.Context, db *sql.DB, months []time.Time) ([]string, error) {
+	var missing []string
+	for _, table := range partitionedEventTables {
+		for _, start := range months {
+			child := partitionChildName(table, start)
+			ok, err := partitionExists(ctx, db, table, child)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				missing = append(missing, child)
+			}
+		}
+	}
+	return missing, nil
+}
+
+// PartitionStatus is the /health "event_partitions" block.
+type PartitionStatus struct {
+	CheckedAt   time.Time `json:"checked_at"`
+	MonthsAhead int       `json:"months_ahead"`
+	Missing     []string  `json:"missing"`
+	CheckError  string    `json:"check_error,omitempty"`
+}
+
+var (
+	partitionStatusMu sync.RWMutex
+	partitionStatus   PartitionStatus
+)
+
+func publishPartitionStatus(missing []string, err error) {
+	st := PartitionStatus{CheckedAt: time.Now().UTC(), MonthsAhead: monthsAhead, Missing: missing}
+	if st.Missing == nil {
+		st.Missing = []string{}
+	}
+	if err != nil {
+		st.CheckError = err.Error()
+	}
+	partitionStatusMu.Lock()
+	partitionStatus = st
+	partitionStatusMu.Unlock()
+}
+
+// CurrentPartitionStatus is the last ensure's gap check (in-memory).
+func CurrentPartitionStatus() PartitionStatus {
+	partitionStatusMu.RLock()
+	defer partitionStatusMu.RUnlock()
+	return partitionStatus
 }
 
 // partitionExists reports whether child is already attached to parent. The

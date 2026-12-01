@@ -124,6 +124,9 @@ func (hc *HealthChecker) HandleHealth(w http.ResponseWriter, r *http.Request) {
 		// Per-send side-effect write-behind (in-memory). pending_sends growing or
 		// blocked_adds climbing = the flush cannot keep up with sending.
 		"send_effects": worker.CurrentSendEffectsStatus(),
+		// Monthly event partitions: missing non-empty = an insert outage is
+		// scheduled for that month (PartitionManager, boot + daily).
+		"event_partitions": worker.CurrentPartitionStatus(),
 		// Tracking-event retention: mode and the monthly partitions wholly past
 		// retention (catalog read by the cleanup pass; nothing is dropped).
 		"tracking_retention": worker.CurrentTrackingRetentionStatus(),
