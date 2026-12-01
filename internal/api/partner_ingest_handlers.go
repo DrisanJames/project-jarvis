@@ -349,9 +349,9 @@ func (h *PartnerIngestHandler) HandlePostRecords(w http.ResponseWriter, r *http.
 		return
 	}
 	if indexDeferred {
-		// The S3 object is already persisted — operators can still recover
-		// it via the slicer's S3-discovery fallback. Return a soft error so
-		// the partner is told the upload completed but the indexing failed.
+		// The S3 object is persisted and a deferred marker records the
+		// missing index row; the deferred sweeper inserts it (count on
+		// /health partner_ingest_deferred). Tell the partner not to resend.
 		partnerErrorResponse(w, http.StatusAccepted, "batch_indexing_deferred",
 			"Records persisted to S3 but indexing is deferred. Batch will be picked up automatically.")
 		return
@@ -393,7 +393,10 @@ type partnerBatchPersistInput struct {
 // both. Returns:
 //   - err != nil            — the S3 upload failed; nothing was persisted.
 //   - indexDeferred == true — S3 succeeded but the DB index insert failed;
-//     the slicer's S3-discovery fallback will pick the batch up.
+//     a deferred marker (dataingest.DeferredKey) was written and the
+//     deferred sweeper (worker.PartnerDeferredSweeper) inserts the row.
+//   - err != nil also when the index insert AND the marker write both failed
+//     (nothing would ever read the object, so the caller must retry).
 func persistPartnerBatch(ctx context.Context, db *sql.DB, s3c *PartnerIngestS3Client, in partnerBatchPersistInput) (s3Key string, bytesWritten int64, indexDeferred bool, err error) {
 	var canonicalNDJSON bytes.Buffer
 	for _, rec := range in.Records {
@@ -451,24 +454,57 @@ func persistPartnerBatch(ctx context.Context, db *sql.DB, s3c *PartnerIngestS3Cl
 		supplyClass = dataingest.SupplyClassFor(sourcePath)
 	}
 
-	_, dbErr := db.ExecContext(ctx, `
-		INSERT INTO partner_inbound_batches
-		    (id, dataset_id, partner_id, s3_bucket, s3_key, record_count, status,
-		     emergency_stopped, next_record_offset, received_at, ingest_metadata,
-		     supply_class, source_path)
-		VALUES ($1, $2, $3, $4, $5, $6, 'received', false, 0, $7, $8::jsonb,
-		        NULLIF($9,''), NULLIF($10,''))
-	`,
+	_, dbErr := db.ExecContext(ctx, dataingest.InsertPartnerBatchSQL,
 		in.BatchID, in.DatasetID, in.PartnerID,
 		s3c.Bucket(), s3Key, len(in.Records),
 		in.ReceivedAt,
 		mustJSONString(ingestMeta),
 		supplyClass, sourcePath,
 	)
-	if dbErr != nil {
-		return s3Key, bytesWritten, true, nil
+	if dbErr == nil {
+		return s3Key, bytesWritten, false, nil
 	}
-	return s3Key, bytesWritten, false, nil
+	// The object is in S3 but the slicer only reads partner_inbound_batches:
+	// without a durable hand-off this batch is never read again (audit
+	// 2026-12-01 defect 1 — the old code swallowed this error unlogged).
+	// Write the marker the deferred sweeper turns into the row. If even the
+	// marker cannot be written, fail the request so the caller retries —
+	// a 202 here would be a promise nothing can keep.
+	log.Printf("[partner-ingest] batch index insert failed — writing deferred marker batch=%s dataset=%s key=%s records=%d err=%v",
+		in.BatchID, in.DatasetID, s3Key, len(in.Records), dbErr)
+	marker := dataingest.DeferredBatch{
+		BatchID:        in.BatchID,
+		DatasetID:      in.DatasetID,
+		PartnerID:      in.PartnerID,
+		S3Bucket:       s3c.Bucket(),
+		S3Key:          s3Key,
+		RecordCount:    len(in.Records),
+		ReceivedAt:     in.ReceivedAt,
+		IngestMetadata: ingestMeta,
+		SupplyClass:    supplyClass,
+		SourcePath:     sourcePath,
+		DeferredAt:     time.Now().UTC(),
+		DeferredBy:     "door",
+		Reason:         truncateErr(dbErr, 300),
+	}
+	if mErr := s3c.UploadDeferredMarker(ctx, marker); mErr != nil {
+		log.Printf("[partner-ingest] deferred marker write FAILED batch=%s key=%s err=%v — returning an error so the caller retries",
+			in.BatchID, s3Key, mErr)
+		return s3Key, bytesWritten, false, fmt.Errorf("batch index insert failed (%v) and deferred marker write failed: %w", dbErr, mErr)
+	}
+	return s3Key, bytesWritten, true, nil
+}
+
+// truncateErr renders an error for a marker / log field, capped at n bytes.
+func truncateErr(err error, n int) string {
+	if err == nil {
+		return ""
+	}
+	s := err.Error()
+	if len(s) > n {
+		return s[:n]
+	}
+	return s
 }
 
 // metaString reads a string value out of an ingest_metadata map, returning ""
