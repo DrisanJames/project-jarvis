@@ -32,8 +32,11 @@ type composeFailure struct {
 // (internal/api/inbox_score.go), which needs the bytes that leave the box,
 // not a lookalike. Keep this the single composition path.
 func (p *SendWorkerPool) composeMessage(ctx context.Context, item QueueItem) (*EmailMessage, *composeFailure) {
-	// Offer content override: use creative HTML, subject line, from name if assigned
-	if item.CreativeID != uuid.Nil {
+	// Offer content override: use creative HTML, subject line, from name if assigned.
+	// The creative and subject lookups never match on the live enqueue paths
+	// (deadOfferOverrideLookupsSkipped, compose_dead_lookups.go); the flag skips them.
+	skipDead := deadOfferOverrideLookupsSkipped()
+	if item.CreativeID != uuid.Nil && !skipDead {
 		var creativeHTML string
 		if err := p.db.QueryRowContext(ctx,
 			`SELECT html_content FROM mailing_offer_creatives WHERE id=$1`,
@@ -41,7 +44,7 @@ func (p *SendWorkerPool) composeMessage(ctx context.Context, item QueueItem) (*E
 			item.HTMLContent = creativeHTML
 		}
 	}
-	if item.SubjectLineID != uuid.Nil {
+	if item.SubjectLineID != uuid.Nil && !skipDead {
 		var subjectText string
 		if err := p.db.QueryRowContext(ctx,
 			`SELECT subject_line FROM mailing_offer_subject_lines WHERE id=$1`,
