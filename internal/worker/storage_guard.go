@@ -52,7 +52,11 @@ type StorageSnapshot struct {
 	QueueAcceptedHTML    int64     `json:"queue_accepted_with_html"`
 	QueueTerminalAged    int64     `json:"queue_terminal_aged_14d"`
 	AcctRawUnprocessed   int64     `json:"acct_raw_unprocessed"`
-	Alerts               []string  `json:"alerts,omitempty"`
+	// *Capped: the bounded count stopped at threshold+1, so the value means
+	// "more than the threshold", not an exact row count.
+	QueueTerminalAgedCapped  bool     `json:"queue_terminal_aged_14d_capped,omitempty"`
+	AcctRawUnprocessedCapped bool     `json:"acct_raw_unprocessed_capped,omitempty"`
+	Alerts                   []string `json:"alerts,omitempty"`
 }
 
 // StorageGuard evaluates storage and replication invariants on a ticker.
@@ -119,6 +123,10 @@ func (g *StorageGuard) Start(ctx context.Context) {
 }
 
 func (g *StorageGuard) runOnce(ctx context.Context) {
+	if !storageGuardBoundedCountsDisabled() {
+		g.runOnceBounded(ctx)
+		return
+	}
 	queryCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 
