@@ -101,7 +101,75 @@ func isSESRelayRow(r rawAcctRow) bool {
 		strings.Contains(strings.ToLower(r.vmta), "ses")
 }
 
+// summaryKey / summaryDelta: one pmta_acct_daily_summary row and the counts a
+// batch adds to it. add() is the single classification of a raw record.
+type summaryKey struct {
+	date         string
+	campaignID   string // UUID string or empty
+	recipientISP string
+}
+
+type summaryDelta struct {
+	delivered         int
+	relayedToSES      int
+	hardBounce        int
+	softBounce        int
+	reputationBlocked int
+	complained        int
+	deferred          int
+	total             int
+}
+
+func (d *summaryDelta) add(r rawAcctRow) {
+	d.total++
+
+	switch r.recordType {
+	case "d":
+		if isSESRelayRow(r) {
+			d.relayedToSES++
+		} else {
+			d.delivered++
+		}
+	case "b":
+		switch classifyBounce(r.bounceCat) {
+		case bounceHard:
+			d.hardBounce++
+		case bounceReputation:
+			d.reputationBlocked++
+		default:
+			d.softBounce++
+		}
+	case "f":
+		d.complained++
+	case "t", "tq":
+		d.deferred++
+	}
+}
+
+// acctSummaryUpsertSQL adds one batch's deltas to a summary row.
+const acctSummaryUpsertSQL = `
+			INSERT INTO pmta_acct_daily_summary
+				(id, summary_date, campaign_id, recipient_isp, delivered, relayed_to_ses, hard_bounced,
+				 soft_bounced, reputation_blocked, complained, deferred, total_records, last_updated_at)
+			VALUES (gen_random_uuid(), $1::date, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
+			ON CONFLICT (summary_date, COALESCE(campaign_id, '00000000-0000-0000-0000-000000000000'::uuid), recipient_isp)
+			DO UPDATE SET
+				delivered = pmta_acct_daily_summary.delivered + EXCLUDED.delivered,
+				relayed_to_ses = pmta_acct_daily_summary.relayed_to_ses + EXCLUDED.relayed_to_ses,
+				hard_bounced = pmta_acct_daily_summary.hard_bounced + EXCLUDED.hard_bounced,
+				soft_bounced = pmta_acct_daily_summary.soft_bounced + EXCLUDED.soft_bounced,
+				reputation_blocked = pmta_acct_daily_summary.reputation_blocked + EXCLUDED.reputation_blocked,
+				complained = pmta_acct_daily_summary.complained + EXCLUDED.complained,
+				deferred = pmta_acct_daily_summary.deferred + EXCLUDED.deferred,
+				total_records = pmta_acct_daily_summary.total_records + EXCLUDED.total_records,
+				last_updated_at = NOW()
+		`
+
 func (b *AcctSummaryBuilder) processBatch() {
+	if !acctSummaryAtomicDisabled() {
+		b.processTickAtomic()
+		return
+	}
 	ctx, cancel := context.WithTimeout(b.ctx, summaryQueryTimeout)
 	defer cancel()
 
@@ -119,22 +187,6 @@ func (b *AcctSummaryBuilder) processBatch() {
 		return
 	}
 	defer rows.Close()
-
-	type summaryKey struct {
-		date        string
-		campaignID  string // UUID string or empty
-		recipientISP string
-	}
-	type summaryDelta struct {
-		delivered          int
-		relayedToSES       int
-		hardBounce         int
-		softBounce         int
-		reputationBlocked  int
-		complained         int
-		deferred           int
-		total              int
-	}
 
 	deltas := make(map[summaryKey]*summaryDelta)
 	var processedIDs []int64
@@ -162,29 +214,7 @@ func (b *AcctSummaryBuilder) processBatch() {
 			d = &summaryDelta{}
 			deltas[key] = d
 		}
-		d.total++
-
-		switch r.recordType {
-		case "d":
-			if isSESRelayRow(r) {
-				d.relayedToSES++
-			} else {
-				d.delivered++
-			}
-		case "b":
-			switch classifyBounce(r.bounceCat) {
-			case bounceHard:
-				d.hardBounce++
-			case bounceReputation:
-				d.reputationBlocked++
-			default:
-				d.softBounce++
-			}
-		case "f":
-			d.complained++
-		case "t", "tq":
-			d.deferred++
-		}
+		d.add(r)
 
 		processedIDs = append(processedIDs, r.id)
 		resolvedUpdates = append(resolvedUpdates, struct {
@@ -205,23 +235,7 @@ func (b *AcctSummaryBuilder) processBatch() {
 			campIDParam = key.campaignID
 		}
 
-		_, err := b.db.ExecContext(ctx, `
-			INSERT INTO pmta_acct_daily_summary
-				(id, summary_date, campaign_id, recipient_isp, delivered, relayed_to_ses, hard_bounced,
-				 soft_bounced, reputation_blocked, complained, deferred, total_records, last_updated_at)
-			VALUES (gen_random_uuid(), $1::date, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
-			ON CONFLICT (summary_date, COALESCE(campaign_id, '00000000-0000-0000-0000-000000000000'::uuid), recipient_isp)
-			DO UPDATE SET
-				delivered = pmta_acct_daily_summary.delivered + EXCLUDED.delivered,
-				relayed_to_ses = pmta_acct_daily_summary.relayed_to_ses + EXCLUDED.relayed_to_ses,
-				hard_bounced = pmta_acct_daily_summary.hard_bounced + EXCLUDED.hard_bounced,
-				soft_bounced = pmta_acct_daily_summary.soft_bounced + EXCLUDED.soft_bounced,
-				reputation_blocked = pmta_acct_daily_summary.reputation_blocked + EXCLUDED.reputation_blocked,
-				complained = pmta_acct_daily_summary.complained + EXCLUDED.complained,
-				deferred = pmta_acct_daily_summary.deferred + EXCLUDED.deferred,
-				total_records = pmta_acct_daily_summary.total_records + EXCLUDED.total_records,
-				last_updated_at = NOW()
-		`, key.date, campIDParam, key.recipientISP, d.delivered, d.relayedToSES, d.hardBounce,
+		_, err := b.db.ExecContext(ctx, acctSummaryUpsertSQL, key.date, campIDParam, key.recipientISP, d.delivered, d.relayedToSES, d.hardBounce,
 			d.softBounce, d.reputationBlocked, d.complained, d.deferred, d.total)
 		if err != nil {
 			log.Printf("[AcctSummary] upsert error for %s/%s/%s: %v",
