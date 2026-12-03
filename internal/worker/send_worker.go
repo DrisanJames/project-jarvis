@@ -2171,18 +2171,32 @@ func (p *SendWorkerPool) processItem(item QueueItem) error {
 		}()
 	}
 
-	// Gate: skip if campaign was cancelled or paused after claim
-	var campStatus string
-	if p.db.QueryRowContext(ctx, "SELECT status FROM mailing_campaigns WHERE id=$1", item.CampaignID).Scan(&campStatus) == nil {
+	var suppressionListIDs []string
+	if campaignGateCombinedEnabled() {
+		// B2 step 1: status + suppression_list_ids in ONE read (campaign_gate_read.go).
+		campStatus, ids, err := p.loadCampaignGate(ctx, item.CampaignID)
 		if campStatus == "cancelled" || campStatus == "paused" {
 			return p.markSkipped(ctx, item.ID, "campaign_"+campStatus)
 		}
-	}
+		if err != nil {
+			log.Printf("Error loading suppression lists for campaign %s: %v", item.CampaignID, err)
+		}
+		suppressionListIDs = ids
+	} else {
+		// Gate: skip if campaign was cancelled or paused after claim
+		var campStatus string
+		if p.db.QueryRowContext(ctx, "SELECT status FROM mailing_campaigns WHERE id=$1", item.CampaignID).Scan(&campStatus) == nil {
+			if campStatus == "cancelled" || campStatus == "paused" {
+				return p.markSkipped(ctx, item.ID, "campaign_"+campStatus)
+			}
+		}
 
-	// Load campaign's suppression list IDs and check suppression
-	suppressionListIDs, err := p.getCampaignSuppressionListIDs(ctx, item.CampaignID)
-	if err != nil {
-		log.Printf("Error loading suppression lists for campaign %s: %v", item.CampaignID, err)
+		// Load campaign's suppression list IDs and check suppression
+		ids, err := p.getCampaignSuppressionListIDs(ctx, item.CampaignID)
+		if err != nil {
+			log.Printf("Error loading suppression lists for campaign %s: %v", item.CampaignID, err)
+		}
+		suppressionListIDs = ids
 	}
 	if len(suppressionListIDs) > 0 {
 		suppressed, err := p.checkSuppression(ctx, item.Email, suppressionListIDs)
@@ -2418,6 +2432,13 @@ func (p *SendWorkerPool) getCampaignSuppressionListIDs(ctx context.Context, camp
 	if err != nil {
 		return nil, fmt.Errorf("load campaign suppression lists: %w", err)
 	}
+	return parseSuppressionListIDs(raw)
+}
+
+// parseSuppressionListIDs decodes mailing_campaigns.suppression_list_ids::text.
+// Shared by getCampaignSuppressionListIDs and loadCampaignGate so both read
+// paths parse identically.
+func parseSuppressionListIDs(raw sql.NullString) ([]string, error) {
 	if !raw.Valid || raw.String == "" || raw.String == "[]" || raw.String == "null" {
 		return nil, nil
 	}
