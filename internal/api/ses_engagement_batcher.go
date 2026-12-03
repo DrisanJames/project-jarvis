@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 )
 
 // ses_engagement_batcher.go removes the hot-row bottleneck from SES event ingest.
@@ -366,8 +369,7 @@ func (b *sesEngagementBatcher) flushCampaignChunk(ctx context.Context, ids []uui
 		FROM (VALUES ` + strings.Join(tuples, ",") + `)
 			AS v(id, opens, uopens, clicks, uclicks, delivered, bounces, hard, soft, complaints)
 		WHERE c.id = v.id`
-	_, err := b.db.ExecContext(ctx, q, args...)
-	return err
+	return execCounterFlush(ctx, b.db, q, args...)
 }
 
 // flushSubscribers writes every pending subscriber denorm delta in ONE
@@ -455,7 +457,23 @@ func (b *sesEngagementBatcher) flushSubscriberChunk(ctx context.Context, ids []u
 		FROM (VALUES ` + strings.Join(tuples, ",") + `)
 			AS v(id, opens, clicks, last_open, last_click)
 		WHERE s.id = v.id`
-	_, err := b.db.ExecContext(ctx, q, args...)
+	return execCounterFlush(ctx, b.db, q, args...)
+}
+
+// execCounterFlush runs one batched counter UPDATE and retries it ONCE on
+// SQLSTATE 40P01 (deadlock_detected). The victim statement was rolled back
+// whole (autocommit), so the retry cannot double-apply a delta; a second
+// failure returns the error and flush() merges the deltas back for the next
+// tick, as before. COUNTER_FLUSH_DEADLOCK_RETRY_DISABLED=true removes the
+// in-place retry (same env as the worker-side counter batchers).
+func execCounterFlush(ctx context.Context, db *sql.DB, q string, args ...interface{}) error {
+	_, err := db.ExecContext(ctx, q, args...)
+	var pe *pq.Error
+	if err != nil && errors.As(err, &pe) && pe.Code == "40P01" && ctx.Err() == nil &&
+		!strings.EqualFold(strings.TrimSpace(os.Getenv("COUNTER_FLUSH_DEADLOCK_RETRY_DISABLED")), "true") {
+		log.Printf("[ses-engagement] flush hit deadlock_detected (40P01), retrying once")
+		_, err = db.ExecContext(ctx, q, args...)
+	}
 	return err
 }
 

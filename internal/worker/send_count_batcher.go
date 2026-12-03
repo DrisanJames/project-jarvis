@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/lib/pq"
 )
 
 // send_count_batcher.go takes mailing_campaigns.sent_count off the per-message
@@ -236,6 +239,27 @@ func (b *sendCountBatcher) flushChunk(ctx context.Context, ids []string, snap ma
 	}
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	_, err := b.db.ExecContext(cctx, b.flushHead+strings.Join(tuples, ",")+b.flushTail, args...)
+	q := b.flushHead + strings.Join(tuples, ",") + b.flushTail
+	_, err := b.db.ExecContext(cctx, q, args...)
+	if isDeadlockErr(err) && counterFlushDeadlockRetryEnabled() && cctx.Err() == nil {
+		// The deadlock victim's statement was rolled back whole (autocommit), so
+		// re-running it cannot double-apply a delta. One immediate retry; a
+		// second failure falls back to the merge-back + next-tick retry.
+		log.Printf("[%s] flush chunk of %d rows hit deadlock_detected (40P01), retrying once", b.label, len(ids))
+		_, err = b.db.ExecContext(cctx, q, args...)
+	}
 	return err
+}
+
+// isDeadlockErr reports SQLSTATE 40P01 (deadlock_detected).
+func isDeadlockErr(err error) bool {
+	var pe *pq.Error
+	return err != nil && errors.As(err, &pe) && pe.Code == "40P01"
+}
+
+// counterFlushDeadlockRetryEnabled: COUNTER_FLUSH_DEADLOCK_RETRY_DISABLED=true
+// restores the previous behaviour (no in-place retry; deltas merge back and the
+// next tick retries). Default ON.
+func counterFlushDeadlockRetryEnabled() bool {
+	return !strings.EqualFold(strings.TrimSpace(os.Getenv("COUNTER_FLUSH_DEADLOCK_RETRY_DISABLED")), "true")
 }
