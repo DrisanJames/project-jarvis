@@ -2443,18 +2443,7 @@ func (p *SendWorkerPool) getCampaignSuppressionListIDs(ctx context.Context, camp
 func (p *SendWorkerPool) markSent(ctx context.Context, item QueueItem, messageID, vmta string) error {
 	var err error
 	if p.isDurable() {
-		_, err = p.db.ExecContext(ctx, `
-			UPDATE mailing_campaign_queue
-			SET status = 'accepted',
-			    message_id = $2,
-			    sent_at = NOW(),
-			    submitted_at = NOW(),
-			    pmta_response = $3,
-			    html_content = NULL,
-			    plain_content = NULL
-			WHERE id = $1
-			  AND status = 'submitting'
-		`, item.ID, messageID, vmta)
+		_, err = p.db.ExecContext(ctx, markSentDurableQuery(), item.ID, messageID, vmta)
 	} else {
 		_, err = p.db.ExecContext(ctx, `
 			UPDATE mailing_campaign_queue
