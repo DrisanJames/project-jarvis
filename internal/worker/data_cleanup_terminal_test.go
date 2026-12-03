@@ -17,6 +17,8 @@ import (
 // old campaign-driven shape (WHERE campaign_id = $1, no status/age filter,
 // joined to mailing_campaigns) would fail this expectation.
 func TestCleanupTerminalQueueItems_RowAgeDriven(t *testing.T) {
+	// Legacy statement, reached only through the kill switch (keyset is default).
+	t.Setenv("DATA_CLEANUP_TERMINAL_KEYSET_DISABLED", "1")
 	db, mock, err := sqlmock.New()
 	if err != nil {
 		t.Fatal(err)
@@ -51,6 +53,8 @@ func TestCleanupTerminalQueueItems_RowAgeDriven(t *testing.T) {
 // when EVERY gate sample shows sustained IO-wait saturation at the purge's own
 // (higher) threshold, the purge defers (no DELETE issued) and only logs stats.
 func TestCleanupTerminalQueueItems_DefersWhenPrimaryBusy(t *testing.T) {
+	// Legacy statement, reached only through the kill switch (keyset is default).
+	t.Setenv("DATA_CLEANUP_TERMINAL_KEYSET_DISABLED", "1")
 	db, mock, err := sqlmock.New()
 	if err != nil {
 		t.Fatal(err)
@@ -83,6 +87,8 @@ func TestCleanupTerminalQueueItems_DefersWhenPrimaryBusy(t *testing.T) {
 // the purge — this exact condition (steady-state 12-21 backends) starved the
 // purge for ~43 of 45 hourly cycles while the backlog grew to 1.75M rows.
 func TestCleanupTerminalQueueItems_RunsAboveSlimThreshold(t *testing.T) {
+	// Legacy statement, reached only through the kill switch (keyset is default).
+	t.Setenv("DATA_CLEANUP_TERMINAL_KEYSET_DISABLED", "1")
 	db, mock, err := sqlmock.New()
 	if err != nil {
 		t.Fatal(err)
@@ -111,6 +117,8 @@ func TestCleanupTerminalQueueItems_RunsAboveSlimThreshold(t *testing.T) {
 // TestCleanupTerminalQueueItems_GateOpensOnLaterSample: one saturated sample
 // is a spike, not a storm — a later sample below the threshold opens the gate.
 func TestCleanupTerminalQueueItems_GateOpensOnLaterSample(t *testing.T) {
+	// Legacy statement, reached only through the kill switch (keyset is default).
+	t.Setenv("DATA_CLEANUP_TERMINAL_KEYSET_DISABLED", "1")
 	db, mock, err := sqlmock.New()
 	if err != nil {
 		t.Fatal(err)
@@ -142,6 +150,8 @@ func TestCleanupTerminalQueueItems_GateOpensOnLaterSample(t *testing.T) {
 // batch (e.g. one 60s statement timeout) no longer forfeits the cycle — the
 // batch is retried and the purge completes.
 func TestCleanupTerminalQueueItems_RetriesFailedBatch(t *testing.T) {
+	// Legacy statement, reached only through the kill switch (keyset is default).
+	t.Setenv("DATA_CLEANUP_TERMINAL_KEYSET_DISABLED", "1")
 	db, mock, err := sqlmock.New()
 	if err != nil {
 		t.Fatal(err)
@@ -172,6 +182,8 @@ func TestCleanupTerminalQueueItems_RetriesFailedBatch(t *testing.T) {
 // budget is bounded — after terminalPurgeMaxBatchRetries consecutive failures
 // the cycle stops (stats still logged) instead of looping forever.
 func TestCleanupTerminalQueueItems_GivesUpAfterConsecutiveBatchErrors(t *testing.T) {
+	// Legacy statement, reached only through the kill switch (keyset is default).
+	t.Setenv("DATA_CLEANUP_TERMINAL_KEYSET_DISABLED", "1")
 	db, mock, err := sqlmock.New()
 	if err != nil {
 		t.Fatal(err)

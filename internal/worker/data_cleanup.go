@@ -132,6 +132,11 @@ type DataCleanupWorker struct {
 	batchByTable    map[string]int
 	okByTable       map[string]int
 	shrunkThisCycle map[string]bool
+
+	// Keyset terminal purge (data_cleanup_terminal_keyset.go): per-status
+	// resume cursor, dropped every terminalPurgeCursorTTL.
+	purgeCursors      map[string]terminalPurgeCursor
+	purgeCursorsSetAt time.Time
 }
 
 // NewDataCleanupWorker creates a new cleanup worker with default settings.
@@ -251,6 +256,10 @@ func (dc *DataCleanupWorker) cleanupQueueItems(ctx context.Context) {
 // heavy IO load, cap rows per cycle so a large backlog drains over a few cycles
 // instead of one WAL burst, and pace between batches.
 func (dc *DataCleanupWorker) cleanupTerminalQueueItems(ctx context.Context) {
+	if !terminalPurgeKeysetDisabled() {
+		dc.cleanupTerminalQueueItemsKeyset(ctx)
+		return
+	}
 	if dc.purgeGateBusy(ctx) {
 		log.Printf("[DataCleanup] terminal queue purge deferred — primary under sustained heavy IO load (>=%d backends in IO wait across %d samples)", terminalPurgeMaxIOWaitBackends, purgeGateSamples)
 		dc.logTerminalQueueStats(ctx)

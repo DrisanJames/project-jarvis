@@ -391,6 +391,8 @@ func TestDataCleanup_BatchDelete_NoRegrowFromZeroRowOrOtherTables(t *testing.T) 
 // fixed 10,000, including after a timeout (old behavior).
 func TestDataCleanup_AdaptiveBatchKillSwitch_FixedSizeEverywhere(t *testing.T) {
 	t.Setenv("DATA_CLEANUP_ADAPTIVE_BATCH_DISABLED", " TRUE ")
+	// The terminal-purge leg below pins the legacy statement (kill switch).
+	t.Setenv("DATA_CLEANUP_TERMINAL_KEYSET_DISABLED", "1")
 	dc, mock, done := newCleanupMock(t)
 	defer done()
 	buf := captureCleanupLog(t)
@@ -475,6 +477,8 @@ func TestDataCleanup_LeaseUnlockError_DiscardsConnection(t *testing.T) {
 // and the next cycle's purge starts at the reduced size. The retry budget
 // (terminalPurgeMaxBatchRetries) is unchanged.
 func TestDataCleanup_TerminalPurge_TimeoutHalvesLimit(t *testing.T) {
+	// Legacy statement, reached only through the kill switch (keyset is default).
+	t.Setenv("DATA_CLEANUP_TERMINAL_KEYSET_DISABLED", "1")
 	dc, mock, done := newCleanupMock(t)
 	defer done()
 	buf := captureCleanupLog(t)
