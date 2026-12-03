@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log"
+	"os"
 	"strings"
 	"time"
 
@@ -39,7 +40,33 @@ func NewSuppressionListWorker(db *sql.DB, interval time.Duration) *SuppressionLi
 	}
 }
 
+// suppressionListWorkerEnabled gates the worker (dbopt T4/E3, 2026-12-02).
+//
+// Default OFF. Measured on prod 2026-12-03: since its first run on 2026-04-03
+// the worker has written ZERO suppression entries — suppression_list_runs
+// holds 62,797 'failed' runs (54,971 "exhausted query: canceling statement
+// due to statement timeout": the per-brand 90-day aggregate over ~10M
+// 'delivered' tracking rows cannot finish under the pool's 30 s
+// statement_timeout; 7,800 FK violations: insertHashes writes list ids from
+// mailing_lists while mailing_suppression_entries.list_id references
+// mailing_suppression_lists) and 8,817 'completed' runs, all with
+// suppressed_count = 0. Every run (24 h, and again ~90 s after every
+// restart) still spends up to 30 s of tracking-partition scans per brand
+// (~299 brands; 1,718 timeouts = ~14 h of DB time in the last 48 h).
+// Nothing reads its output. Turning it into a working sunset filter would
+// START suppressing audiences — an operator decision, not a maintenance fix.
+//
+// SUPPRESSION_LIST_WORKER_ENABLED=1 restores the previous behaviour exactly.
+func suppressionListWorkerEnabled() bool {
+	v := strings.TrimSpace(os.Getenv("SUPPRESSION_LIST_WORKER_ENABLED"))
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
 func (w *SuppressionListWorker) Start(ctx context.Context) {
+	if !suppressionListWorkerEnabled() {
+		log.Println("[suppression-list] disabled (SUPPRESSION_LIST_WORKER_ENABLED unset) — no run scheduled")
+		return
+	}
 	go func() {
 		time.Sleep(90 * time.Second)
 		w.run(ctx)
