@@ -2236,6 +2236,9 @@ var PartnerVerticals = []string{
 	"internal_auto_insurance_v3", "internal_auto_insurance_v4",
 	"internal_auto_insurance_v5", "internal_auto_insurance_v6",
 	"internal_auto_insurance_v7",
+	// SFTP Plus vertical feeds (operator 2026-12-05): each vertical separated,
+	// tagged and mailed as its own programme (welcome + vertical offers).
+	"auto_insurance_web", "consumer_cellular",
 }
 
 // validVerticals is DERIVED from PartnerVerticals — never write to it and

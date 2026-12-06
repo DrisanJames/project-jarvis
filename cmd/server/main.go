@@ -12879,6 +12879,18 @@ END $$`},
 		// yahoo_family (operator 2026-09-07): the ONLY drip lane that mails the
 		// yahoo family. Same widen-once shape as the entry below it; the guard
 		// literal names THIS vertical (the newest) so the block cannot no-op.
+		// SFTP Plus vertical feeds (operator 2026-12-05): auto_insurance_web and
+		// consumer_cellular, each its own dataset and vertical. Same widen-once shape;
+		// the guard literal names the NEWEST vertical (consumer_cellular). The list is
+		// the live constraint read from prod on 2026-12-05 plus the two new names.
+		{"dec05_partner_datasets_vertical_sftp_verticals", `DO $$ BEGIN
+			IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='partner_datasets_vertical_check'
+				AND pg_get_constraintdef(oid) LIKE '%consumer_cellular%') THEN
+				ALTER TABLE partner_datasets DROP CONSTRAINT IF EXISTS partner_datasets_vertical_check;
+				ALTER TABLE partner_datasets ADD CONSTRAINT partner_datasets_vertical_check
+					CHECK (vertical = ANY (ARRAY['refi_heloc','personal_loans','tax_relief','remodel','direct_offer','clickers_samsclub','metal_roofing_signal','samsclub_internal','flooring','term_life','senior_care','auto_insurance','jarvis_att','jarvis_apple','consumer','internal_auto_insurance','internal_auto_insurance_v2','internal_auto_insurance_v3','internal_auto_insurance_v4','internal_auto_insurance_v5','internal_auto_insurance_v6','internal_auto_insurance_v7','internal_auto_insurance_v8','internal_auto_insurance_v9','internal_auto_insurance_v10','internal_auto_insurance_v11','internal_auto_insurance_v12','internal_auto_insurance_gmail_v1','internal_auto_insurance_gmail_v2','wcl_remail','converters_sams','converters_loans','converters_heloc','converters_auto','converters_roofing','converters_life','chw_choice','globe_choice','sams_choice','yahoo_family','auto_insurance_web','consumer_cellular'])) NOT VALID;
+			END IF;
+		END $$`},
 		{"sep07_partner_datasets_vertical_yahoo_family", `DO $$ BEGIN
 			IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='partner_datasets_vertical_check'
 				AND pg_get_constraintdef(oid) LIKE '%yahoo_family%') THEN
