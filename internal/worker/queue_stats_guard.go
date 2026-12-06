@@ -17,6 +17,9 @@ package worker
 // index's reltuples < depth/50. Two consecutive STALE samples -> ANALYZE under a
 // distlock (one ECS task), 120 s budget, at most once per 10 min per task.
 //
+// A refresh pages only when it repeats within 1h of the previous one on the
+// same task; a single self-healed refresh is logged, not paged.
+//
 // QUEUE_STATS_GUARD=off disables; =observe logs + alerts without ANALYZE.
 // QUEUE_STATS_GUARD_MIN_QUEUED (default 20000) is the depth floor.
 //
@@ -47,6 +50,7 @@ const (
 	queueStatsGuardRatio        = 50
 	queueStatsGuardSamples      = 2
 	queueStatsGuardDepthMaxAge  = 11 * time.Minute // self-check ticks every 5 min
+	queueStatsGuardRepeatWindow = time.Hour        // page only when a refresh repeats within this window
 	QueueStatsGuardLockKey      = "queue-stats-guard-analyze"
 	queueStatsGuardCatalogQuery = `
 		SELECT c.relname, c.reltuples::bigint
@@ -78,6 +82,7 @@ type QueueStatsGuard struct {
 
 	staleStreak int
 	lastAction  time.Time // last ANALYZE attempt (or observe alert); cooldown anchor
+	lastRefresh time.Time // last successful ANALYZE on this task; repeat-page anchor
 }
 
 // NewQueueStatsGuard builds the guard. lock should come from distlock.NewLock
@@ -210,9 +215,16 @@ func (g *QueueStatsGuard) runOnce(ctx context.Context) {
 	statsGuardAnalyzes.Add(1)
 	statsGuardLastAt.Store(time.Now().UnixNano())
 	log.Printf("[QueueStatsGuard] stale planner stats: reltuples=%d live_queued=%d -> ANALYZE (took %s)", minRel, depth, took)
+	// A single self-healed refresh is not actionable: log it only. Page when
+	// the stats collapse again within the repeat window (ops-triage AP-6930EE75).
+	prev := g.lastRefresh
+	g.lastRefresh = g.now()
+	if prev.IsZero() || g.lastRefresh.Sub(prev) >= queueStatsGuardRepeatWindow {
+		return
+	}
 	g.alert(ctx, fmt.Sprintf(
-		"Queue planner statistics · were stale, refreshed · ANALYZE took %s\nIndex reltuples: %s\nLive queued: %s rows\nNext: none unless it repeats within 1h",
-		took, comma(int(minRel)), comma(int(depth))))
+		"Queue planner statistics · stale again within 1h, refreshed · ANALYZE took %s\nPrevious refresh: %s ago\nIndex reltuples: %s\nLive queued: %s rows",
+		took, g.lastRefresh.Sub(prev).Round(time.Minute), comma(int(minRel)), comma(int(depth))))
 }
 
 // indexReltuples returns the smaller reltuples of the two indexes

@@ -71,11 +71,34 @@ func TestQueueStatsGuard_StaleTwice_OneAnalyzeOneNotify(t *testing.T) {
 	require.Equal(t, 1, lock.acquires)
 	require.Equal(t, 1, lock.releases)
 	require.Equal(t, before+1, statsGuardAnalyzes.Load())
+	require.Empty(t, al.drain(), "a single self-healed refresh is logged, not paged")
+	require.NotNil(t, CurrentSendLiveness().StatsGuardLastAt)
+}
+
+func TestQueueStatsGuard_RepeatWithinHour_Pages(t *testing.T) {
+	g, mock, _, al, now := newGuard(t, 652000)
+	stale := func() {
+		mock.ExpectQuery(reCatalog).WillReturnRows(catalogRows(0, 0))
+		mock.ExpectQuery(reCatalog).WillReturnRows(catalogRows(0, 0))
+		expectAnalyze(mock, nil)
+		g.runOnce(context.Background())
+		g.runOnce(context.Background())
+	}
+	stale()
+	require.Empty(t, al.drain())
+
+	*now = now.Add(30 * time.Minute) // repeat inside 1h -> page
+	stale()
 	msgs := al.drain()
 	require.Len(t, msgs, 1)
-	require.Contains(t, msgs[0].Body, "Queue planner statistics · were stale, refreshed")
+	require.Contains(t, msgs[0].Body, "Queue planner statistics · stale again within 1h, refreshed")
+	require.Contains(t, msgs[0].Body, "Previous refresh: 30m0s ago")
 	require.Contains(t, msgs[0].Body, "Live queued: 652,000 rows")
-	require.NotNil(t, CurrentSendLiveness().StatsGuardLastAt)
+
+	*now = now.Add(2 * time.Hour) // next one outside 1h -> log only
+	stale()
+	require.Empty(t, al.drain())
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestQueueStatsGuard_StaleOnce_None(t *testing.T) {
@@ -178,5 +201,5 @@ func TestQueueStatsGuard_ExecError_CountedRetriedAfterCooldown(t *testing.T) {
 	g.runOnce(context.Background())
 	require.NoError(t, mock.ExpectationsWereMet())
 	require.Equal(t, 2, lock.acquires)
-	require.Len(t, al.drain(), 1)
+	require.Empty(t, al.drain(), "first successful refresh is logged, not paged")
 }
