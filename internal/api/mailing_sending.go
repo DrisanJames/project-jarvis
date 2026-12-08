@@ -375,6 +375,15 @@ func (svc *MailingService) HandleSendTestEmail(w http.ResponseWriter, r *http.Re
 					pmtaExtraHeaders = make(map[string]string)
 				}
 				pmtaExtraHeaders[injectionRoutingHeader] = "kumo"
+				// Route like production: Kumo boxes resolve per-IP egress names (mta-<pfx>-NN), and not every
+				// box's policy resolves "<pfx>-<isp>-pool" (Colo 2 refuses it: "resolving egress pool
+				// 'hty-general-pool': deserialize error" — 2026-12-08, every test send to Colo 2 dead-lettered).
+				if pool := pmtaExtraHeaders["X-Virtual-MTA"]; pool != "" {
+					if v := svc.kumoTestVMTA(ctx, pool); v != "" {
+						log.Printf("[SendTest] kumo: pool %s -> egress %s", pool, v)
+						pmtaExtraHeaders["X-Virtual-MTA"] = v
+					}
+				}
 			}
 			result, err = svc.sendViaPMTAAPI(ctx, *profile.APIEndpoint, input.To, fromEmail, fromName, replyEmail, input.Subject, input.HTMLContent, input.TextContent, pmtaExtraHeaders)
 		} else {
@@ -1064,6 +1073,30 @@ const injectionRoutingHeader = "X-Injection-Routing"
 // This avoids SMTP port blocking issues between AWS and OVH.
 // Endpoint: POST {api_endpoint}/api/inject/v1
 // Optional extraHeaders inject additional RFC822 headers (e.g. X-Job for campaign tracking).
+// kumoTestVMTA picks one live IP of the pool and returns its per-IP egress name (the hostname's first label,
+// worker.vmtaShortName's rule), which is what the send worker injects on Kumo. "" keeps the pool name.
+func (svc *MailingService) kumoTestVMTA(ctx context.Context, pool string) string {
+	if svc.db == nil {
+		return ""
+	}
+	var host string
+	err := svc.db.QueryRowContext(ctx, `
+		SELECT ia.hostname FROM mailing_ip_addresses ia
+		JOIN mailing_ip_pools p ON p.id = ia.pool_id
+		WHERE p.name = $1 AND ia.status IN ('active','warmup') AND COALESCE(ia.hostname,'') <> ''
+		ORDER BY random() LIMIT 1`, pool).Scan(&host)
+	if err != nil {
+		return ""
+	}
+	if i := strings.Index(host, "."); i > 0 {
+		host = host[:i]
+	}
+	if !strings.HasPrefix(host, "mta-") {
+		return "" // reused (nx) addresses inject by pool name, as production does (vmtaPool.routeFor)
+	}
+	return host
+}
+
 func (svc *MailingService) sendViaPMTAAPI(ctx context.Context, apiEndpoint, to, fromEmail, fromName, replyEmail, subject, htmlContent, textContent string, extraHeaders ...map[string]string) (map[string]interface{}, error) {
 	if apiEndpoint == "" {
 		return nil, fmt.Errorf("PMTA API endpoint not configured")
