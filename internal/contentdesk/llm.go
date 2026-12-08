@@ -208,6 +208,9 @@ type GenerateRequest struct {
 	// transcribe verified input (the draft). Thinking tokens count against
 	// MaxTokens.
 	NoThinking bool
+	// ImageURLs are sent as URL image inputs ahead of the prompt (the safety
+	// screen's image check). https only.
+	ImageURLs []string
 }
 
 // GenerateResult is the structured JSON plus what it cost.
@@ -305,6 +308,17 @@ func schemaRequired(s map[string]any) []string {
 	return nil
 }
 
+// userContent is the user turn: any image inputs, then the prompt.
+func userContent(req GenerateRequest) []anthropic.ContentBlockParamUnion {
+	var out []anthropic.ContentBlockParamUnion
+	for _, u := range req.ImageURLs {
+		if strings.HasPrefix(u, "https://") {
+			out = append(out, anthropic.NewImageBlock(anthropic.URLImageSourceParam{URL: u}))
+		}
+	}
+	return append(out, anthropic.NewTextBlock(req.Prompt))
+}
+
 // buildParams assembles the request.
 func (l *AnthropicLLM) buildParams(req GenerateRequest, model string) (anthropic.MessageNewParams, error) {
 	maxTok := req.MaxTokens
@@ -319,7 +333,7 @@ func (l *AnthropicLLM) buildParams(req GenerateRequest, model string) (anthropic
 			CacheControl: anthropic.NewCacheControlEphemeralParam(),
 		}},
 		Messages: []anthropic.MessageParam{
-			anthropic.NewUserMessage(anthropic.NewTextBlock(req.Prompt)),
+			anthropic.NewUserMessage(userContent(req)...),
 		},
 	}
 	if req.NoThinking {

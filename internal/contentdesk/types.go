@@ -65,7 +65,7 @@ const (
 )
 
 // Stages is the canonical order.
-var Stages = []string{StageResearch, StageRederive, StageDraft, StagePackage, StageCodeChecks, StageJudgment, StageRevise}
+var Stages = []string{StageResearch, StageRederive, StageDraft, StagePackage, StageCodeChecks, StageJudgment, StageRevise, StageSafety}
 
 // AllowedBlockTypes is the closed set of typed blocks a draft may contain.
 var AllowedBlockTypes = map[string]bool{

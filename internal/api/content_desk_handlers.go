@@ -77,6 +77,73 @@ func (s *ContentDeskService) RegisterAdminRoutes(root chi.Router) {
 	root.Post(contentDeskAdminPrefix+"/releases", contentDeskAdminOnly(s.HandleCreateRelease))
 	root.Post(contentDeskAdminPrefix+"/releases/{id}/status", contentDeskAdminOnly(s.HandleReleaseStatus))
 	root.Post(contentDeskAdminPrefix+"/ops-report", contentDeskAdminOnly(s.HandleOpsReport))
+	root.Post(contentDeskAdminPrefix+"/admin/editor-requeue", contentDeskAdminOnly(s.HandleEditorRequeue))
+}
+
+// Editor requeue caps: per call, and the default when no limit is given.
+const (
+	editorRequeueDefault = 25
+	editorRequeueMax     = 200
+)
+
+// HandleEditorRequeue — admin POST /api/mailing/content-desk/admin/editor-requeue
+// body {"confirm": bool, "limit": n}. DRY by default: lists the in_review
+// articles it would push back through the editor. With confirm=true it files
+// a "changes" review on each one's current revision and re-queues it
+// (Store.RequeueForEditor — the same path as a reviewer's "changes" + POST
+// articles/{id}/run), at most limit (≤ 200) per call. Idempotent: an article
+// already moved is skipped with its reason. Refused while
+// CONTENT_DESK_EDITOR_FINALIZE is off — a re-run without the editor's final
+// pass replays the same held revision.
+func (s *ContentDeskService) HandleEditorRequeue(w http.ResponseWriter, r *http.Request) {
+	org, ok := contentDeskOrg(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Confirm bool `json:"confirm"`
+		Limit   int  `json:"limit"`
+	}
+	if r.ContentLength != 0 && !contentDeskDecode(w, r, &body) {
+		return
+	}
+	limit := body.Limit
+	if limit <= 0 {
+		limit = editorRequeueDefault
+	}
+	if limit > editorRequeueMax {
+		limit = editorRequeueMax
+	}
+	ctx, cancel := contentDeskCtx(r)
+	defer cancel()
+	refs, total, err := s.store.InReviewArticles(ctx, org, limit)
+	if err != nil {
+		contentDeskError(w, "list in_review", err)
+		return
+	}
+	resp := map[string]any{"dry_run": !body.Confirm, "in_review_total": total, "limit": limit, "articles": refs,
+		"editor_finalize": contentdesk.EditorFinalizeEnabled(), "safety_screen": contentdesk.SafetyScreenEnabled(),
+		"agent_review": contentdesk.AgentReviewEnabled(), "pipeline_enabled": contentdesk.Enabled()}
+	if !body.Confirm {
+		respondJSON(w, http.StatusOK, resp)
+		return
+	}
+	if !contentdesk.EditorFinalizeEnabled() || !contentdesk.AgentReviewEnabled() {
+		respondError(w, http.StatusConflict, "CONTENT_DESK_EDITOR_FINALIZE and CONTENT_DESK_AGENT_REVIEW must be 1 — a re-run without the editor's final pass replays the same held revision")
+		return
+	}
+	var queued []string
+	skipped := map[string]string{}
+	for _, ref := range refs {
+		if err := s.store.RequeueForEditor(ctx, org, ref); err != nil {
+			skipped[ref.ArticleID] = err.Error()
+			continue
+		}
+		queued = append(queued, ref.ArticleID)
+	}
+	log.Printf("[ContentDesk] editor-requeue org=%s: queued %d of %d listed (%d in review), %d skipped", org, len(queued), len(refs), total, len(skipped))
+	resp["queued"], resp["skipped"] = queued, skipped
+	respondJSON(w, http.StatusOK, resp)
 }
 
 // contentDeskAdminOnly: X-Admin-Key must equal ADMIN_API_KEY; an unset key

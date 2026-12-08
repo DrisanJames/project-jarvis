@@ -446,6 +446,66 @@ func (s *Store) EnqueueRun(ctx context.Context, org, id string) error {
 	return tx.Commit()
 }
 
+// EditorRedrafts counts the times the desk's editor sent this article back
+// for a fresh draft (its "changes" reviews); the draft stage hashes it.
+func (s *Store) EditorRedrafts(ctx context.Context, org, articleID string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM content_reviews rv JOIN content_revisions r ON r.id = rv.revision_id
+		WHERE r.article_id = $1 AND rv.org_id = $2 AND rv.reviewer = $3 AND rv.decision = 'changes'`,
+		articleID, org, AgentEditor).Scan(&n)
+	return n, err
+}
+
+// InReviewRef is one in_review article and its current revision hash.
+type InReviewRef struct {
+	ArticleID    string `json:"article_id"`
+	RevisionHash string `json:"revision_hash"`
+	Title        string `json:"title"`
+}
+
+// InReviewArticles lists in_review articles, oldest update first, at most
+// limit, plus how many there are in all.
+func (s *Store) InReviewArticles(ctx context.Context, org string, limit int) ([]InReviewRef, int, error) {
+	var total int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM content_articles WHERE org_id = $1 AND status = 'in_review'`, org).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT a.id, COALESCE(r.revision_hash, ''), COALESCE(r.package->>'title', '')
+		FROM content_articles a LEFT JOIN content_revisions r ON r.id = a.current_revision_id
+		WHERE a.org_id = $1 AND a.status = 'in_review'
+		ORDER BY a.updated_at, a.id LIMIT $2`, org, limit)
+	if err != nil {
+		return nil, total, err
+	}
+	defer rows.Close()
+	out := []InReviewRef{}
+	for rows.Next() {
+		var x InReviewRef
+		if err := rows.Scan(&x.ArticleID, &x.RevisionHash, &x.Title); err != nil {
+			return nil, total, err
+		}
+		out = append(out, x)
+	}
+	return out, total, rows.Err()
+}
+
+// RequeueForEditor pushes one in_review article back through the pipeline
+// (and so the editor) along the existing path: a "changes" review on its
+// current revision, then EnqueueRun. Idempotent: an article no longer in
+// review, or whose revision moved, is refused with ErrConflict/ErrHashMismatch
+// and nothing is written. The review is filed as AgentEditorRequeue, which
+// does not count as a redraft — cached stages replay.
+func (s *Store) RequeueForEditor(ctx context.Context, org string, ref InReviewRef) error {
+	if _, _, err := s.SubmitReview(ctx, org, ref.ArticleID, ReviewInput{RevisionHash: ref.RevisionHash, Reviewer: AgentEditorRequeue,
+		Role: "primary", Decision: "changes", Findings: []Finding{{Severity: "S3", CaughtBy: "human",
+			Text: "requeued through the editor (admin editor-requeue)"}}}); err != nil {
+		return err
+	}
+	return s.EnqueueRun(ctx, org, ref.ArticleID)
+}
+
 // StopRun dequeues an article (its stage runs exhausted or refused).
 func (s *Store) StopRun(ctx context.Context, org, id string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE content_articles SET run_requested_at = NULL, updated_at = NOW() WHERE id = $1 AND org_id = $2`, id, org)

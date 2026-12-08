@@ -222,9 +222,20 @@ func (p *Pipeline) Run(ctx context.Context, org, articleID string) error {
 	}
 	fp := claimFingerprint(current)
 
-	// 3. draft
-	raw, u, err = p.RunStage(ctx, org, articleID, StageDraft,
-		mustHash(map[string]any{"brief": briefHash, "voice": in.Site.Voice, "claims": fp, "contract": citationContractVersion}),
+	// 3. draft. An article the editor sent back to the desk drafts fresh:
+	// the redraft count joins the hash (absent at 0, so existing drafts
+	// replay unchanged).
+	draftKey := map[string]any{"brief": briefHash, "voice": in.Site.Voice, "claims": fp, "contract": citationContractVersion}
+	redrafts := 0
+	if EditorFinalizeEnabled() {
+		if redrafts, err = p.Store.EditorRedrafts(ctx, org, articleID); err != nil {
+			return err
+		}
+		if redrafts > 0 {
+			draftKey["redraft"] = redrafts
+		}
+	}
+	raw, u, err = p.RunStage(ctx, org, articleID, StageDraft, mustHash(draftKey),
 		func(ctx context.Context) (any, Usage, error) { return p.draft(ctx, in, current) })
 	total.Add(u)
 	if err != nil {
@@ -335,6 +346,13 @@ func (p *Pipeline) Run(ctx context.Context, org, articleID string) error {
 		}
 		if err := json.Unmarshal(raw, &a.judgment); err != nil {
 			return a, fmt.Errorf("judgment output: %w", err)
+		}
+		// offensive-content screen (CONTENT_DESK_SAFETY_SCREEN=1): an S1
+		// check on this revision; a screen that does not complete fails it.
+		if SafetyScreenEnabled() {
+			sc, u := p.safetyStage(ctx, in, org, articleID, a.revHash, a.pkg)
+			total.Add(u)
+			a.code = append(a.code, sc)
 		}
 		return a, nil
 	}
@@ -486,6 +504,17 @@ func (p *Pipeline) Run(ctx context.Context, org, articleID string) error {
 		}
 	}
 
+	// 7d'. editor finalize (CONTENT_DESK_EDITOR_FINALIZE=1, editor.go): the
+	// editor cuts whatever still carries a hard finding, repairs the schema
+	// and failed calculations, and re-assesses; what it cannot make
+	// approvable — or hollows out — goes back to the desk for a fresh draft.
+	var fin finalizeOutcome
+	if EditorFinalizeEnabled() && AgentReviewEnabled() && a.hardBlockers() > 0 {
+		if fin, err = p.editorFinalize(ctx, articleID, &a, byKey, latest, assess); err != nil {
+			return err
+		}
+	}
+
 	// 7e. second pass (consequential): converge before the revision is saved
 	// (agent_review.go secondPassConverge); agent review files the second
 	// approval from this verdict.
@@ -496,6 +525,26 @@ func (p *Pipeline) Run(ctx context.Context, org, articleID string) error {
 
 	if _, _, err := p.Store.SaveRevision(ctx, org, articleID, a.pkg, a.refs, Checks{Code: a.code, Judgment: a.judgment}, total); err != nil {
 		return err
+	}
+	// Still flagged offensive after the writer, packager and editor: reject.
+	if SafetyScreenEnabled() && AgentReviewEnabled() && offensiveFlagged(a.code) {
+		var fs []Finding
+		for _, c := range a.code {
+			if c.Name == CheckOffensive && !c.Passed {
+				for _, d := range c.Details {
+					fs = append(fs, Finding{Severity: "S1", CaughtBy: "code", Text: clip("offensive content: "+d, 500)})
+				}
+			}
+		}
+		if _, _, err := p.Store.SubmitReview(ctx, org, articleID, ReviewInput{RevisionHash: a.revHash, Reviewer: AgentEditor, Role: "primary",
+			Decision: "reject", Findings: fs}); err != nil {
+			return fmt.Errorf("editor reject (offensive content): %w", err)
+		}
+		log.Printf("[ContentDesk] safety article=%s: rejected — still flagged offensive after the editor: %d unit(s)", articleID, len(fs))
+		return nil
+	}
+	if fin.redraft != "" {
+		return p.returnToDesk(ctx, org, articleID, a.revHash, fin.redraft, redrafts)
 	}
 	// 8. agent review (CONTENT_DESK_AGENT_REVIEW=1): approve a clean revision.
 	return p.agentReview(ctx, in, org, articleID, a, byKey, second)

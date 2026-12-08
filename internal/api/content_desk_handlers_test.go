@@ -210,3 +210,40 @@ func TestContentDeskOpsStatus_Shape(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Editor requeue: closed without the admin key; DRY by default (lists, writes
+// nothing); confirm refused while CONTENT_DESK_EDITOR_FINALIZE is off.
+func TestContentDeskEditorRequeue_DryByDefaultAndGated(t *testing.T) {
+	t.Setenv("ADMIN_API_KEY", "k")
+	t.Setenv(contentdesk.EnvEditorFinalize, "")
+	t.Setenv(contentdesk.EnvAgentReview, "1")
+	h, mock, _ := newCDRouter(t)
+	path := "/api/mailing/content-desk/admin/editor-requeue"
+	if rec := cdDo(h, http.MethodPost, path, `{}`, nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("no admin key must be 401, got %d", rec.Code)
+	}
+	art := "33333333-3333-3333-3333-333333333333"
+	expectList := func() {
+		mock.ExpectQuery(regexp.QuoteMeta("SELECT COUNT(*) FROM content_articles WHERE org_id = $1 AND status = 'in_review'")).WithArgs(cdOrg).
+			WillReturnRows(sqlmock.NewRows([]string{"n"}).AddRow(164))
+		mock.ExpectQuery(regexp.QuoteMeta("WHERE a.org_id = $1 AND a.status = 'in_review'")).WithArgs(cdOrg, 25).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "h", "t"}).AddRow(art, strings.Repeat("a", 64), "A title"))
+	}
+	expectList()
+	rec := cdDo(h, http.MethodPost, path, `{}`, map[string]string{"X-Admin-Key": "k"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("dry run: %d %s", rec.Code, rec.Body.String())
+	}
+	var got map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &got)
+	if got["dry_run"] != true || got["in_review_total"].(float64) != 164 || got["queued"] != nil {
+		t.Fatalf("dry run must list and write nothing: %v", got)
+	}
+	expectList()
+	if rec := cdDo(h, http.MethodPost, path, `{"confirm":true}`, map[string]string{"X-Admin-Key": "k"}); rec.Code != http.StatusConflict {
+		t.Fatalf("confirm with the editor flag off must be 409, got %d %s", rec.Code, rec.Body.String())
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
