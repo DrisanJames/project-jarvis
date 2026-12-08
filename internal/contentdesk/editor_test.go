@@ -200,7 +200,7 @@ func TestRepairSchema_MakesThePackageConform(t *testing.T) {
 	calc := &Calc{Inputs: []CalcInput{{Name: "a", Value: 2}}, Formula: "a * 2", Result: 4}
 	blocks := []Block{
 		{ID: "l", Type: "lede", Text: "Intro sentence here."},
-		{ID: "st", Type: "stat", Calc: calc, Caption: "Two doubled is four."},                                       // live: 30 of these
+		{ID: "st", Type: "stat", Calc: calc, Caption: "Two doubled is four."},                                             // live: 30 of these
 		{ID: "an", Type: "document_anatomy", Heading: "Parts", Rows: [][]string{{"Part", "Meaning"}, {"Box 1", "Wages"}}}, // live: 22+
 		{ID: "cal", Type: "section", Calc: calc},
 		{ID: "fq", Type: "faq", Items: []string{"What is it?", "A thing.", "Why?", "Because.", "Orphan?"}},
