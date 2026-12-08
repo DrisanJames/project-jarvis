@@ -942,6 +942,7 @@ func (svc *MailingService) sendViaSMTP(ctx context.Context, host string, port in
 	msg.WriteString(fmt.Sprintf("To: %s\r\n", to))
 	msg.WriteString(worker.BuildSubjectHeader(subject))
 	msg.WriteString(fmt.Sprintf("Message-ID: <%s>\r\n", messageID))
+	msg.WriteString("Date: " + time.Now().UTC().Format(time.RFC1123Z) + "\r\n") // RFC 5322 §3.6: required
 	msg.WriteString("MIME-Version: 1.0\r\n")
 	if replyEmail != "" {
 		msg.WriteString(fmt.Sprintf("Reply-To: %s\r\n", replyEmail))
@@ -1078,47 +1079,30 @@ func (svc *MailingService) sendViaPMTAAPI(ctx context.Context, apiEndpoint, to, 
 	messageID := fmt.Sprintf("%s@%s", uuid.New().String(), msgDomain)
 	boundary := fmt.Sprintf("=_%s", uuid.New().String()[:16])
 
-	var rfc822 bytes.Buffer
-	rfc822.WriteString(worker.BuildFromHeader(fromName, fromEmail))
-	rfc822.WriteString(fmt.Sprintf("To: %s\r\n", to))
-	rfc822.WriteString(worker.BuildSubjectHeader(subject))
-	rfc822.WriteString(fmt.Sprintf("Message-ID: <%s>\r\n", messageID))
-	rfc822.WriteString("MIME-Version: 1.0\r\n")
-	if replyEmail != "" {
-		rfc822.WriteString(fmt.Sprintf("Reply-To: %s\r\n", replyEmail))
-	}
+	// One builder for test and production bytes (worker.BuildRFC822, rfc822.go): the hand-rolled copy that
+	// lived here shipped no Date header, which aboutmy.email reported as "required header Date is missing"
+	// on every PMTA test send (2026-12-08) while production mail — built by BuildRFC822 — carried it.
 	kumoRouting := false
-	for _, hdrs := range extraHeaders {
-		for k, v := range hdrs {
+	hdrs := map[string]string{}
+	for _, h := range extraHeaders {
+		for k, v := range h {
 			if k == injectionRoutingHeader {
 				kumoRouting = v == "kumo"
 				continue
 			}
-			rfc822.WriteString(fmt.Sprintf("%s: %s\r\n", k, v))
+			hdrs[k] = v
 		}
 	}
-	rfc822.WriteString(fmt.Sprintf("Content-Type: multipart/alternative; boundary=\"%s\"\r\n", boundary))
-	rfc822.WriteString("\r\n")
-
-	if textContent != "" {
-		rfc822.WriteString(fmt.Sprintf("--%s\r\n", boundary))
-		rfc822.WriteString("Content-Type: text/plain; charset=UTF-8\r\n")
-		rfc822.WriteString("Content-Transfer-Encoding: quoted-printable\r\n\r\n")
-		rfc822.WriteString(qpEncode(textContent))
-		rfc822.WriteString("\r\n")
-	}
-	rfc822.WriteString(fmt.Sprintf("--%s\r\n", boundary))
-	rfc822.WriteString("Content-Type: text/html; charset=UTF-8\r\n")
-	rfc822.WriteString("Content-Transfer-Encoding: quoted-printable\r\n\r\n")
-	rfc822.WriteString(qpEncode(htmlContent))
-	rfc822.WriteString("\r\n")
-	rfc822.WriteString(fmt.Sprintf("--%s--\r\n", boundary))
+	rfc822 := worker.BuildRFC822(&worker.EmailMessage{
+		Email: to, FromName: fromName, FromEmail: fromEmail, ReplyTo: replyEmail, Subject: subject,
+		HTMLContent: htmlContent, TextContent: textContent, Headers: hdrs,
+	}, messageID, boundary)
 
 	// PMTA injection API payload
 	payload := map[string]interface{}{
 		"envelope_sender": fromEmail,
 		"recipients":      []map[string]string{{"email": to}},
-		"content":         rfc822.String(),
+		"content":         rfc822,
 	}
 
 	// Pass vmta in the JSON payload so PMTA routes to the correct pool.
