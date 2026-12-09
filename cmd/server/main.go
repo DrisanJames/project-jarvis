@@ -751,6 +751,9 @@ func main() {
 					// batcher instead of 3-4 autocommit statements per event
 					// (kill switch TRACKING_ENGAGEMENT_BATCH_DISABLED=true).
 					trackingConsumer.SetEngagementSink(api.TrackingEngagementSink{})
+					// Offer opt-outs (/track/optout) also land in this task's
+					// per-offer Bloom; the DB row is what plan/send enforce.
+					trackingConsumer.SetOfferBloomAdder(api.OfferBloomAdderFunc{})
 					// Wire the suppression hub's BRAND-SCOPED path BEFORE Start so
 					// SQS-path unsubscribes reach mailing_domain_suppressions —
 					// the email-level set the send path enforces per brand
@@ -7845,6 +7848,27 @@ WHERE NOT EXISTS (SELECT 1 FROM mailing_ip_pools p
 		)`},
 		{"idx_offer_suppressions_offer_sub", `CREATE UNIQUE INDEX IF NOT EXISTS idx_offer_suppressions_offer_sub ON mailing_offer_suppressions(offer_id, subscriber_id)`},
 		{"idx_offer_suppressions_hash", `CREATE INDEX IF NOT EXISTS idx_offer_suppressions_hash ON mailing_offer_suppressions(offer_id, email_hash)`},
+		// Per-offer opt-out outbox (2026-12-09): one row per (offer, subscriber)
+		// opt-out via /track/optout, read by a later Optizmo push. push_eligible
+		// = false for scanner-class IPs (honoured in our suppression, never pushed).
+		{"create_offer_optout_outbox", `CREATE TABLE IF NOT EXISTS mailing_offer_optout_outbox (
+			id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+			organization_id UUID NOT NULL,
+			offer_id UUID NOT NULL,
+			subscriber_id UUID NOT NULL,
+			email_md5 VARCHAR(32) NOT NULL,
+			campaign_id TEXT DEFAULT '',
+			ip_address TEXT DEFAULT '',
+			ip_class VARCHAR(32) DEFAULT '',
+			push_eligible BOOLEAN NOT NULL DEFAULT TRUE,
+			hits INT NOT NULL DEFAULT 1,
+			first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			pushed_at TIMESTAMPTZ,
+			push_ref TEXT DEFAULT '',
+			UNIQUE (offer_id, subscriber_id)
+		)`},
+		{"idx_offer_optout_outbox_pending", `CREATE INDEX IF NOT EXISTS idx_offer_optout_outbox_pending ON mailing_offer_optout_outbox(offer_id, first_seen_at) WHERE pushed_at IS NULL AND push_eligible`},
 
 		{"create_offer_deployments", `CREATE TABLE IF NOT EXISTS mailing_offer_deployments (
 			id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

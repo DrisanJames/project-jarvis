@@ -312,6 +312,10 @@ func (h *ProofSendHandler) sendProofMessage(ctx context.Context, orgID, sendingD
 			sys["brand_unsubscribe_url"] = brandUnsubURL
 		}
 	}
+	// {{ system.offer_optout_url }}: these proofs (creative + offer-proof
+	// paths) carry no mailing_offers id, so the token resolves to the brand
+	// unsubscribe — the live send resolves it per offer (send_worker).
+	setProofOfferOptoutURL(rc, brandUnsubURL)
 	if preheader != "" {
 		rc["preheader"] = preheader
 	}
@@ -367,6 +371,7 @@ func (h *ProofSendHandler) sendProofMessage(ctx context.Context, orgID, sendingD
 		renderedHTML = strings.ReplaceAll(renderedHTML, "{{system.unsubscribe_url}}", unsubURL)
 		renderedHTML = strings.ReplaceAll(renderedHTML, "{{ system.brand_unsubscribe_url }}", brandUnsubURL)
 		renderedHTML = strings.ReplaceAll(renderedHTML, "{{system.brand_unsubscribe_url}}", brandUnsubURL)
+		renderedHTML = worker.ReplaceOfferOptoutToken(renderedHTML, brandUnsubURL)
 	}
 	if !strings.Contains(renderedHTML, "<html") {
 		renderedHTML = "<html><body>" + renderedHTML + "</body></html>"

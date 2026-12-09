@@ -3394,6 +3394,36 @@ func generateUnsubURL(orgID, campaignID, subscriberID, brandRoot, baseURL, secre
 	return fmt.Sprintf("%s/track/unsubscribe/%s/%s", baseURL, encoded, sig)
 }
 
+// GenerateOfferOptoutURL builds the signed PER-OFFER opt-out link
+// (/track/optout, tracking/offer_optout.go): token org|campaign|subscriber|offer,
+// "enc" HMAC like every /track/* link. No email in the URL. The tracking service
+// ENFORCES this signature; GET shows a confirm page, only POST records an
+// offer-level suppression (never a brand unsubscribe). offerID "" or the nil
+// UUID returns "" — callers fall back to the brand unsubscribe URL.
+func GenerateOfferOptoutURL(orgID, campaignID, subscriberID, offerID, baseURL, secret string) string {
+	if offerID == "" || offerID == uuid.Nil.String() || baseURL == "" {
+		return ""
+	}
+	encoded := base64.URLEncoding.EncodeToString([]byte(orgID + "|" + campaignID + "|" + subscriberID + "|" + offerID))
+	return fmt.Sprintf("%s/track/optout/%s/%s", baseURL, encoded, TrackSign(encoded, secret))
+}
+
+// offerOptoutOrFallback is the value of {{ system.offer_optout_url }}: the
+// per-offer link when the item carries an offer, else the brand unsubscribe
+// URL so a creative using the token never ships a dead link.
+func offerOptoutOrFallback(offerURL, fallback string) string {
+	if offerURL != "" {
+		return offerURL
+	}
+	return fallback
+}
+
+// ReplaceOfferOptoutToken resolves both spellings of {{ system.offer_optout_url }}.
+func ReplaceOfferOptoutToken(s, url string) string {
+	s = strings.ReplaceAll(s, "{{ system.offer_optout_url }}", url)
+	return strings.ReplaceAll(s, "{{system.offer_optout_url}}", url)
+}
+
 func (p *SendWorkerPool) generateUnsubscribeURL(campaignID, subscriberID, baseURL string) string {
 	return GenerateUnsubscribeURL(p.orgID, campaignID, subscriberID, baseURL, p.trackingSecret)
 }
@@ -3515,6 +3545,9 @@ func (p *SendWorkerPool) buildRenderContext(item QueueItem, trackBase string) ma
 		// callers that embed it in a template still get a working link.
 		system["brand_unsubscribe_url"] = p.generateBrandUnsubscribeURL(item.CampaignID.String(), item.SubscriberID.String(), item.BrandRoot, tBase)
 		system["preferences_url"] = GeneratePreferencesURL(p.orgID, item.SubscriberID.String(), item.BrandRoot, tBase, p.trackingSecret, time.Now())
+		system["offer_optout_url"] = offerOptoutOrFallback(
+			GenerateOfferOptoutURL(p.orgID, item.CampaignID.String(), item.SubscriberID.String(), item.OfferID.String(), tBase, p.trackingSecret),
+			system["brand_unsubscribe_url"].(string))
 		system["view_in_browser_url"] = fmt.Sprintf("%s/view?cid=%s&sid=%s", tBase, item.CampaignID.String(), item.SubscriberID.String())
 		// Scheme+host of the SENDING profile's tracking domain, no trailing
 		// slash (operator 2026-09-06: the brand resolves from the sending

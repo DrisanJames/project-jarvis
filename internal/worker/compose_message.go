@@ -258,6 +258,13 @@ func (p *SendWorkerPool) composeMessage(ctx context.Context, item QueueItem) (*E
 		htmlContent = strings.ReplaceAll(htmlContent, "{{system.brand_unsubscribe_url}}", brandUnsubURL)
 		textContent = strings.ReplaceAll(textContent, "{{ system.brand_unsubscribe_url }}", brandUnsubURL)
 		textContent = strings.ReplaceAll(textContent, "{{system.brand_unsubscribe_url}}", brandUnsubURL)
+		// Per-offer opt-out link (2026-12-09); brand unsubscribe when the item
+		// carries no offer.
+		offerOptoutURL := offerOptoutOrFallback(
+			GenerateOfferOptoutURL(p.orgID, item.CampaignID.String(), item.SubscriberID.String(), item.OfferID.String(), trackBase, p.trackingSecret),
+			brandUnsubURL)
+		htmlContent = ReplaceOfferOptoutToken(htmlContent, offerOptoutURL)
+		textContent = ReplaceOfferOptoutToken(textContent, offerOptoutURL)
 		prefsURL := GeneratePreferencesURL(p.orgID, item.SubscriberID.String(), item.BrandRoot, trackBase, p.trackingSecret, time.Now())
 		htmlContent = strings.ReplaceAll(htmlContent, "{{ system.preferences_url }}", prefsURL)
 		htmlContent = strings.ReplaceAll(htmlContent, "{{system.preferences_url}}", prefsURL)

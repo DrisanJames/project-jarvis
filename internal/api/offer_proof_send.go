@@ -187,7 +187,18 @@ func (h *ProofSendHandler) sendOneProof(
 		unsubURL = worker.GenerateUnsubscribeURL(h.orgID, proofCampaignID, proofSubscriberID, trackBase, h.trackingSecret)
 	}
 
+	var offerOptoutURL string
+	if trackBase != "" && h.trackingSecret != "" {
+		// Proof subscriber id is a placeholder: a click on the proof's offer
+		// opt-out renders the real page, and the consumer drops the event.
+		offerOptoutURL = worker.GenerateOfferOptoutURL(h.orgID, proofCampaignID, proofSubscriberID, offerID, trackBase, h.trackingSecret)
+		if offerOptoutURL == "" {
+			offerOptoutURL = unsubURL
+		}
+	}
+
 	rc := buildProofRenderContext(recipientEmail, trackBase, emailID, unsubURL, fromEmail)
+	setProofOfferOptoutURL(rc, offerOptoutURL)
 
 	renderedSubject, err := ts.Render("", subject, rc)
 	if err != nil {
@@ -209,6 +220,7 @@ func (h *ProofSendHandler) sendOneProof(
 		)
 		renderedHTML = strings.ReplaceAll(renderedHTML, "{{ system.unsubscribe_url }}", unsubURL)
 		renderedHTML = strings.ReplaceAll(renderedHTML, "{{system.unsubscribe_url}}", unsubURL)
+		renderedHTML = worker.ReplaceOfferOptoutToken(renderedHTML, offerOptoutURL)
 	}
 
 	if !strings.Contains(renderedHTML, "<html") {
@@ -524,5 +536,17 @@ func NewProofSendHandler(db *sql.DB) *ProofSendHandler {
 		trackingSecret: trackSecret,
 		orgID:          "00000000-0000-0000-0000-000000000001",
 		smartLinks:     NewSmartLinkService(db),
+	}
+}
+
+// setProofOfferOptoutURL puts {{ system.offer_optout_url }} in the proof's
+// Liquid context (a missing key renders "" before the post-render replace can
+// see the tag — same reason as brand_unsubscribe_url in creative_proof_send).
+func setProofOfferOptoutURL(rc map[string]interface{}, url string) {
+	if url == "" {
+		return
+	}
+	if sys, ok := rc["system"].(map[string]interface{}); ok {
+		sys["offer_optout_url"] = url
 	}
 }

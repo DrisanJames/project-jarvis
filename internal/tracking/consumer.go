@@ -54,7 +54,31 @@ type Consumer struct {
 	// them into the API's periodic multi-row flush. nil or a false return =
 	// the legacy synchronous statements run, unchanged.
 	engagementSink EngagementSink
-	done           chan struct{}
+	// offerBloom, when wired, adds an offer opt-out's email MD5 to the
+	// task's in-memory per-offer Bloom (api.OfferSuppressionManager) so the
+	// planner sees it before the next rebuild. Optional: the DB row alone is
+	// enforced at plan and send time.
+	offerBloom OfferBloomAdder
+	done       chan struct{}
+}
+
+// OfferBloomAdder is satisfied by api.OfferBloomAdderFunc (wired in main.go;
+// internal/api imports this package, so the dependency points this way).
+type OfferBloomAdder interface {
+	AddHashesToBloom(offerID string, md5Hashes []string) bool
+}
+
+// SetOfferBloomAdder wires the per-offer Bloom add. Safe before or after Start.
+func (c *Consumer) SetOfferBloomAdder(b OfferBloomAdder) {
+	c.wiringMu.Lock()
+	c.offerBloom = b
+	c.wiringMu.Unlock()
+}
+
+func (c *Consumer) getOfferBloom() OfferBloomAdder {
+	c.wiringMu.RLock()
+	defer c.wiringMu.RUnlock()
+	return c.offerBloom
 }
 
 // EngagementSink folds one open/click's counter increments into a batched
@@ -272,6 +296,8 @@ func (c *Consumer) processEvent(ctx context.Context, evt TrackingEvent) error {
 		return c.processClick(ctx, evt)
 	case EventUnsubscribe:
 		return c.processUnsubscribe(ctx, evt)
+	case EventOfferOptout:
+		return c.processOfferOptout(ctx, evt)
 	default:
 		log.Printf("unknown event type: %s", evt.EventType)
 		return nil

@@ -77,6 +77,10 @@ func (h *Handler) Routes() chi.Router {
 	// server's registration in server_routes_mailing.go).
 	r.Post("/track/unsubscribe/{data}", h.HandleUnsubscribe)
 	r.Post("/track/unsubscribe/{data}/{sig}", h.HandleUnsubscribe)
+	// Per-offer opt-out (2026-12-09, offer_optout.go): GET = confirm page
+	// only, POST = record. Signature enforced; offer-level suppression only.
+	r.Get("/track/optout/{data}/{sig}", h.HandleOfferOptout)
+	r.Post("/track/optout/{data}/{sig}", h.HandleOfferOptout)
 	// Path-based, scanner-safe offer redirect.
 	//   Brand-in-path (2026-07-22, the mint default):
 	//     https://t.em.<brand>/o/<brand>/<subscriber_id>/<hash>/<campaign_id>

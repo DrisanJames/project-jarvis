@@ -356,3 +356,15 @@ func (m *OfferSuppressionManager) Stats() map[string]interface{} {
 		"offers":         offers,
 	}
 }
+
+// OfferBloomAdderFunc adds hashes to the task's current OfferSuppressionManager
+// (tracking.OfferBloomAdder for the SQS consumer's offer opt-outs). No manager
+// or no Bloom for the offer = false; the DB row still enforces.
+type OfferBloomAdderFunc struct{}
+
+func (OfferBloomAdderFunc) AddHashesToBloom(offerID string, md5Hashes []string) bool {
+	if m := currentOfferSuppMgr.Load(); m != nil {
+		return m.AddHashesToBloom(offerID, md5Hashes)
+	}
+	return false
+}

@@ -155,7 +155,7 @@ func (h *OptizmoHandlers) HandleRequestScrub(w http.ResponseWriter, r *http.Requ
 		`UPDATE mailing_offers SET optizmo_status = 'scrub_pending', updated_at = NOW() WHERE id = $1`,
 		offerID)
 
-	log.Printf("[Optizmo] scrub requested for offer %s (%s) — job %s, downloading from %s", offerID, offerName, jobID, link)
+	log.Printf("[Optizmo] scrub requested for offer %s (%s) — job %s, downloading from host %s", offerID, offerName, jobID, optizmoLinkHost(link))
 
 	go h.runInlineScrub(jobID, offerID, offerName, link)
 
@@ -807,14 +807,14 @@ func baseName(p string) string {
 func downloadOptizmoHashesPkg(ctx context.Context, token, logPrefix, optizmoLink string) (*optizmoDownloadResult, error) {
 	mak := extractScrubMAK(optizmoLink)
 	if mak == "" {
-		return nil, fmt.Errorf("could not extract MAK from Optizmo link: %s", optizmoLink)
+		return nil, fmt.Errorf("could not extract MAK from Optizmo link (host %s)", optizmoLinkHost(optizmoLink))
 	}
 
 	if token == "" {
 		return nil, fmt.Errorf("no Optizmo API token configured")
 	}
 
-	log.Printf("[Optizmo] %s: using Mailer API flow (mak=%s...)", logPrefix, mak[:min(12, len(mak))])
+	log.Printf("[Optizmo] %s: using Mailer API flow (mak len=%d)", logPrefix, len(mak))
 
 	prepareURL := fmt.Sprintf("%s/accesskey/download/%s?token=%s&format=md5",
 		optizmoMailerAPIBase,
@@ -825,14 +825,14 @@ func downloadOptizmoHashesPkg(ctx context.Context, token, logPrefix, optizmoLink
 	client := &http.Client{Timeout: 3 * time.Minute}
 	prepReq, err := http.NewRequestWithContext(ctx, http.MethodGet, prepareURL, nil)
 	if err != nil {
-		return nil, fmt.Errorf("prepare request: %w", err)
+		return nil, fmt.Errorf("prepare request: %v", redactURLError(err))
 	}
 	prepReq.Header.Set("User-Agent", "IgnitePlatform/1.0 OptizmoScrub")
 	prepReq.Header.Set("Accept", "application/json")
 
 	prepResp, err := client.Do(prepReq)
 	if err != nil {
-		return nil, fmt.Errorf("prepare-download request: %w", err)
+		return nil, fmt.Errorf("prepare-download request: %v", redactURLError(err))
 	}
 	defer prepResp.Body.Close()
 
@@ -894,7 +894,7 @@ func downloadOptizmoHashesPkg(ctx context.Context, token, logPrefix, optizmoLink
 
 		dlResp, dlErr := dlClient.Do(dlReq)
 		if dlErr != nil {
-			log.Printf("[Optizmo] %s: download attempt %d/%d failed: %v", logPrefix, attempt, maxAttempts, dlErr)
+			log.Printf("[Optizmo] %s: download attempt %d/%d failed: %v", logPrefix, attempt, maxAttempts, redactURLError(dlErr))
 			continue
 		}
 
@@ -1580,4 +1580,26 @@ func extractEmail(line string) string {
 	}
 
 	return strings.ToLower(strings.TrimSpace(line))
+}
+
+// optizmoLinkHost returns ONLY the host of an Optizmo link for logs and errors.
+// The path carries the Mailer Access Key and the query the API token; neither
+// may reach a log line or an error string (2026-12-09 security fix).
+func optizmoLinkHost(link string) string {
+	u, err := url.Parse(strings.TrimSpace(link))
+	if err != nil || u.Host == "" {
+		return "unparseable"
+	}
+	return u.Hostname()
+}
+
+// redactURLError strips the request URL from a *url.Error (net/http embeds the
+// full URL — MAK path and token query included — in every transport error) and
+// keeps the host plus the underlying cause.
+func redactURLError(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return fmt.Errorf("%s %s: %v", ue.Op, optizmoLinkHost(ue.URL), ue.Err)
+	}
+	return err
 }

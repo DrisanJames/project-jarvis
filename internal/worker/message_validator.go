@@ -346,6 +346,7 @@ func isApprovedPlatformToken(token string) bool {
 		"first_name": true, "last_name": true, "email": true, "full_name": true,
 		"email_local": true, "email_domain": true,
 		"system.unsubscribe_url": true, "system.preferences_url": true,
+		"system.offer_optout_url":    true,
 		"system.view_in_browser_url": true, "system.current_date": true,
 		"system.current_year": true, "system.current_month": true,
 		"system.current_day": true, "system.current_weekday": true,

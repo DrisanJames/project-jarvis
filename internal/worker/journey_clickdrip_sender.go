@@ -405,8 +405,11 @@ func (s *JourneyClickDripSender) SystemURLs(ctx context.Context, everflowOfferID
 	return map[string]interface{}{
 		"unsubscribe_url":       GenerateUnsubscribeURL(orgID, campaignID, subscriberID, trackBase, s.trackingSecret),
 		"brand_unsubscribe_url": GenerateBrandUnsubscribeURL(orgID, campaignID, subscriberID, brandRootFromEmail(fromEmail), trackBase, s.trackingSecret),
-		"preferences_url":       GeneratePreferencesURL(orgID, subscriberID, brand.RootFromEmail(fromEmail), trackBase, s.trackingSecret, time.Now()),
-		"view_in_browser_url":   fmt.Sprintf("%s/view?cid=%s&sid=%s", trackBase, campaignID, subscriberID),
+		// Click-drip touches carry no mailing_offers id here: the offer
+		// opt-out token falls back to the brand unsubscribe (never a dead link).
+		"offer_optout_url":    GenerateBrandUnsubscribeURL(orgID, campaignID, subscriberID, brandRootFromEmail(fromEmail), trackBase, s.trackingSecret),
+		"preferences_url":     GeneratePreferencesURL(orgID, subscriberID, brand.RootFromEmail(fromEmail), trackBase, s.trackingSecret, time.Now()),
+		"view_in_browser_url": fmt.Sprintf("%s/view?cid=%s&sid=%s", trackBase, campaignID, subscriberID),
 		// Profile tracking host for {{ system.tracking_base }}/o/... links —
 		// overrides the GLOBAL base BuildContext stamped (journey_executor
 		// passes TRACKING_URL to NewContextBuilder), parity with
@@ -435,6 +438,8 @@ func (s *JourneyClickDripSender) renderSystemURLTokens(html, orgID, campaignID, 
 		"{{system.unsubscribe_url}}":         unsubURL,
 		"{{ system.brand_unsubscribe_url }}": brandUnsubURL,
 		"{{system.brand_unsubscribe_url}}":   brandUnsubURL,
+		"{{ system.offer_optout_url }}":      brandUnsubURL,
+		"{{system.offer_optout_url}}":        brandUnsubURL,
 		"{{ system.preferences_url }}":       prefsURL,
 		"{{system.preferences_url}}":         prefsURL,
 	} {

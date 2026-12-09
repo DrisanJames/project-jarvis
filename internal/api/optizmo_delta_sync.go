@@ -280,7 +280,7 @@ func (w *OptizmoDeltaSyncWorker) syncOffer(ctx context.Context, offer syncOfferR
 	}
 
 	logPrefix := fmt.Sprintf("sync %s [%s]", offer.Name, jobID[:8])
-	log.Printf("[DeltaSync] %s: starting download from %s", logPrefix, offer.OptizmoLink)
+	log.Printf("[DeltaSync] %s: starting download from host %s", logPrefix, optizmoLinkHost(offer.OptizmoLink))
 
 	dlResult, dlErr := downloadOptizmoHashesPkg(ctx, w.optizmoToken, logPrefix, offer.OptizmoLink)
 	if dlErr != nil {

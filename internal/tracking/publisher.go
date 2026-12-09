@@ -16,6 +16,11 @@ const (
 	EventOpen        EventType = "opened"
 	EventClick       EventType = "clicked"
 	EventUnsubscribe EventType = "unsubscribed"
+	// EventOfferOptout is a recipient's confirmed (POST) opt-out from ONE
+	// offer via /track/optout — offer-level only, never a brand unsubscribe
+	// (2026-12-09). The consumer writes mailing_offer_suppressions + the
+	// Optizmo push outbox.
+	EventOfferOptout EventType = "offer_optout"
 )
 
 type TrackingEvent struct {
@@ -58,7 +63,15 @@ type TrackingEvent struct {
 	// PixelPos is the open pixel's position marker ("t" top, "b" bottom, ""
 	// unmarked — pixelpos.go). Opens only. omitempty, same contract as Actor /
 	// GatewayAction: an unmarked open is byte-identical on the wire.
-	PixelPos  string    `json:"pixel_pos,omitempty"`
+	PixelPos string `json:"pixel_pos,omitempty"`
+	// OfferID is the mailing_offers id an offer opt-out applies to. Offer
+	// opt-out events only; omitempty keeps every other event byte-identical.
+	OfferID string `json:"offer_id,omitempty"`
+	// IPClass is the tracking service's ignite_ip_classification class for
+	// the request IP at the time of an offer opt-out ("scanner", "hosting",
+	// ...; "" = unclassified). A 'scanner' opt-out is honoured in OUR
+	// suppression but held from the Optizmo push. Offer opt-outs only.
+	IPClass   string    `json:"ip_class,omitempty"`
 	Timestamp time.Time `json:"timestamp"`
 }
 
