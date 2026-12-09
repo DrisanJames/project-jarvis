@@ -98,7 +98,9 @@ func (s *PMTAAPISender) Send(ctx context.Context, msg *EmailMessage) (*SendResul
 	// render-only Inbox Score path so scored bytes == sent bytes).
 	boundary := fmt.Sprintf("=_%s", uuid.New().String()[:16])
 	rfc822 := BuildRFC822(msg, messageID, boundary)
-	rfc822 = AppDKIMSign(ctx, rfc822, msg.FromEmail) // RFC 8058: aligned signature over the list headers (app_dkim.go)
+	if !s.headerRouting { // Kumo re-renders after injection; the box signs instead
+		rfc822 = AppDKIMSign(ctx, rfc822, msg.FromEmail) // RFC 8058: aligned signature over the list headers (app_dkim.go)
+	}
 
 	payload := map[string]interface{}{
 		"envelope_sender": msg.FromEmail,

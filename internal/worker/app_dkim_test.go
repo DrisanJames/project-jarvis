@@ -90,9 +90,10 @@ func TestAppDKIM_SignsListHeadersAndVerifies(t *testing.T) {
 // A box that adds its own signature and trace headers afterwards must not break ours.
 func TestAppDKIM_SurvivesBoxPrependingHeaders(t *testing.T) {
 	k, p := testKey(t)
-	s := signerWith(map[string]string{"kumo/dkim/em.example.com": p})
+	j, _ := json.Marshal(map[string]string{"selector": "jv1", "private_key": p})
+	s := signerWith(map[string]string{"jarvis/dkim/em.example.com": string(j)})
 	signed := s.sign(context.Background(), testMessage(), "hello@em.example.com")
-	boxed := "DKIM-Signature: v=1; a=rsa-sha256; d=em.example.com; s=kumo; h=from; bh=x; b=y\r\nReceived: from box\r\n" + signed
+	boxed := "DKIM-Signature: v=1; a=rsa-sha256; d=em.example.com; s=dkim; h=from; bh=x; b=y\r\nReceived: from box\r\n" + signed
 	vs, _ := dkim.VerifyWithOptions(strings.NewReader(boxed), &dkim.VerifyOptions{LookupTXT: func(string) ([]string, error) {
 		der, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
 		return []string{"v=DKIM1; k=rsa; p=" + base64.StdEncoding.EncodeToString(der)}, nil
@@ -108,10 +109,13 @@ func TestAppDKIM_SurvivesBoxPrependingHeaders(t *testing.T) {
 	}
 }
 
-func TestAppDKIM_KumoFallbackSelector(t *testing.T) {
-	k, p := testKey(t)
-	s := signerWith(map[string]string{"kumo/dkim/em.example.com": p})
-	verify(t, s.sign(context.Background(), testMessage(), "hello@em.example.com"), &k.PublicKey, "kumo")
+// Kumo keys are never used: Kumo re-renders after injection, so a pre-injection signature cannot verify.
+func TestAppDKIM_IgnoresKumoKeys(t *testing.T) {
+	_, p := testKey(t)
+	msg := testMessage()
+	if got := signerWith(map[string]string{"kumo/dkim/em.example.com": p}).sign(context.Background(), msg, "hello@em.example.com"); got != msg {
+		t.Error("signed with a kumo/dkim key")
+	}
 }
 
 func TestAppDKIM_NoKeyOrBadKeyLeavesMessageUnchanged(t *testing.T) {
@@ -142,8 +146,8 @@ func TestAppDKIM_NegativeCacheAvoidsRepeatLookups(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		s.sign(context.Background(), testMessage(), "hello@em.example.com")
 	}
-	if calls != 2 { // jarvis/ then kumo/, once
-		t.Errorf("secret lookups = %d, want 2", calls)
+	if calls != 1 { // jarvis/ once
+		t.Errorf("secret lookups = %d, want 1", calls)
 	}
 	_ = bytes.MinRead
 }

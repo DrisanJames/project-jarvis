@@ -8,8 +8,12 @@ package worker
 //
 // Keys come from Secrets Manager, never the DB:
 //   jarvis/dkim/<domain>  JSON {"selector": "...", "private_key": "<PEM>"}   (keys the platform minted)
-//   kumo/dkim/<domain>    raw PEM, selector "kumo"                         (the Kumo boxes' own keys)
-// A domain with neither secret is sent unchanged. Kill switch: APP_DKIM_SIGN=off.
+// A domain without the secret is sent unchanged. Kill switch: APP_DKIM_SIGN=off.
+//
+// NOT for Kumo: KumoMTA's HTTP inject re-renders every message (re-encodes each MIME part, re-quotes parameters),
+// so a signature made before injection fails "body hash did not verify" (aboutmy.email 2bb72f02, Colo 2,
+// 2026-12-08). Kumo boxes must sign the list headers themselves (dkim_data.toml [base].headers). Keys are minted
+// only for PMTA domains (agents/jobs/app_dkim_keys.py), and Kumo-routed sends skip the signer.
 
 import (
 	"bytes"
@@ -169,13 +173,6 @@ func (s *appDKIMSigner) load(ctx context.Context, domain string) *dkimKey {
 			} else {
 				log.Printf("[AppDKIM] jarvis/dkim/%s: %v", domain, err)
 			}
-		}
-	}
-	if v, err := s.get(ctx, "kumo/dkim/"+domain); err == nil {
-		if sg, err := parseDKIMKey(v); err == nil {
-			return &dkimKey{selector: "kumo", signer: sg, fetched: time.Now()}
-		} else {
-			log.Printf("[AppDKIM] kumo/dkim/%s: %v", domain, err)
 		}
 	}
 	return nil

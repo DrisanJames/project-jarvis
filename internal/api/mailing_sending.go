@@ -1130,7 +1130,9 @@ func (svc *MailingService) sendViaPMTAAPI(ctx context.Context, apiEndpoint, to, 
 		Email: to, FromName: fromName, FromEmail: fromEmail, ReplyTo: replyEmail, Subject: subject,
 		HTMLContent: htmlContent, TextContent: textContent, Headers: hdrs,
 	}, messageID, boundary)
-	rfc822 = worker.AppDKIMSign(ctx, rfc822, fromEmail)
+	if !kumoRouting { // Kumo re-renders after injection; the box signs instead
+		rfc822 = worker.AppDKIMSign(ctx, rfc822, fromEmail)
+	}
 
 	// PMTA injection API payload
 	payload := map[string]interface{}{
