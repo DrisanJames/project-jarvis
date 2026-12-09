@@ -226,6 +226,10 @@ func (h *ProofSendHandler) sendOneProof(
 	if !strings.Contains(renderedHTML, "<html") {
 		renderedHTML = "<html><body>" + renderedHTML + "</body></html>"
 	}
+	// Partner-disclosure parity with the live send — see sendProofMessage.
+	if !pp.RawCreative {
+		renderedHTML = worker.InjectPartnerDisclosureHeader(renderedHTML, proofDisclosureLabel(fromEmail, sendingDomain))
+	}
 
 	headers := map[string]string{
 		"X-Proof-Send": "true",

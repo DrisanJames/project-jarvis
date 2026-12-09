@@ -107,3 +107,11 @@ func disclosureTextParts(brandLabel, email, unsubURL string, now time.Time) (hea
 	}
 	return header, footer
 }
+
+// InjectPartnerDisclosureHeader is the exported entry for callers outside the
+// worker that must mirror the live send (the Creative Studio / offer proof
+// path, internal/api/creative_proof_send.go). Same rules as the send path:
+// kill switch, empty label and legacy baked-in blocks all no-op.
+func InjectPartnerDisclosureHeader(htmlContent, brandLabel string) string {
+	return injectPartnerDisclosureHeader(htmlContent, brandLabel)
+}

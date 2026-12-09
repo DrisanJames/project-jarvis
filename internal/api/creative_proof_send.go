@@ -376,6 +376,15 @@ func (h *ProofSendHandler) sendProofMessage(ctx context.Context, orgID, sendingD
 	if !strings.Contains(renderedHTML, "<html") {
 		renderedHTML = "<html><body>" + renderedHTML + "</body></html>"
 	}
+	// Partner-disclosure header parity with the live send (compose_message.go:
+	// "Partner offer sent by <brand>. You subscribed to <brand> partner
+	// promotions." on every non-raw_creative send, brand = the SENDING brand).
+	// Before this the proof path never injected it, so proofs (and the seed
+	// gate) showed a body the live send does not ship (operator 2026-12-09).
+	// The text part below is derived from this HTML, so it carries the line too.
+	if !pp.RawCreative {
+		renderedHTML = worker.InjectPartnerDisclosureHeader(renderedHTML, proofDisclosureLabel(fromEmail, sendingDomain))
+	}
 
 	headers := map[string]string{}
 	for k, v := range extraHeaders {
@@ -515,4 +524,15 @@ func looksLikeEmail(s string) bool {
 	}
 	domain := s[at+1:]
 	return strings.Contains(domain, ".") && !strings.HasSuffix(domain, ".")
+}
+
+// proofDisclosureLabel resolves the brand the live send names in the partner
+// disclosure: compose_message.go uses brand.Label(item.BrandRoot), falling back
+// to the From address's root. The proof has no queue item, so it takes the
+// From address first, then the sending domain.
+func proofDisclosureLabel(fromEmail, sendingDomain string) string {
+	if root := brand.RootFromEmail(fromEmail); root != "" {
+		return brand.Label(root)
+	}
+	return brand.Label(sendingDomain)
 }
