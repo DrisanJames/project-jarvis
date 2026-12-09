@@ -12891,6 +12891,19 @@ END $$`},
 					CHECK (vertical = ANY (ARRAY['refi_heloc','personal_loans','tax_relief','remodel','direct_offer','clickers_samsclub','metal_roofing_signal','samsclub_internal','flooring','term_life','senior_care','auto_insurance','jarvis_att','jarvis_apple','consumer','internal_auto_insurance','internal_auto_insurance_v2','internal_auto_insurance_v3','internal_auto_insurance_v4','internal_auto_insurance_v5','internal_auto_insurance_v6','internal_auto_insurance_v7','internal_auto_insurance_v8','internal_auto_insurance_v9','internal_auto_insurance_v10','internal_auto_insurance_v11','internal_auto_insurance_v12','internal_auto_insurance_gmail_v1','internal_auto_insurance_gmail_v2','wcl_remail','converters_sams','converters_loans','converters_heloc','converters_auto','converters_roofing','converters_life','chw_choice','globe_choice','sams_choice','yahoo_family','auto_insurance_web','consumer_cellular'])) NOT VALID;
 			END IF;
 		END $$`},
+		// Legacy pre-MPP source-arm verticals (operator 2026-12-08): legacy_gp_<code> x11,
+		// one dataset per code (agents/pipeline/legacy_gp.py). Same widen-once shape; the
+		// guard literal names the NEWEST vertical (legacy_gp_other). The list is the live
+		// constraint read from prod on 2026-12-08 (= the dec05 list above, 42 names) plus
+		// the eleven new names. NOT VALID: existing rows are not re-validated.
+		{"dec08_partner_datasets_vertical_legacy_gp", `DO $$ BEGIN
+			IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='partner_datasets_vertical_check'
+				AND pg_get_constraintdef(oid) LIKE '%legacy_gp_other%') THEN
+				ALTER TABLE partner_datasets DROP CONSTRAINT IF EXISTS partner_datasets_vertical_check;
+				ALTER TABLE partner_datasets ADD CONSTRAINT partner_datasets_vertical_check
+					CHECK (vertical = ANY (ARRAY['refi_heloc','personal_loans','tax_relief','remodel','direct_offer','clickers_samsclub','metal_roofing_signal','samsclub_internal','flooring','term_life','senior_care','auto_insurance','jarvis_att','jarvis_apple','consumer','internal_auto_insurance','internal_auto_insurance_v2','internal_auto_insurance_v3','internal_auto_insurance_v4','internal_auto_insurance_v5','internal_auto_insurance_v6','internal_auto_insurance_v7','internal_auto_insurance_v8','internal_auto_insurance_v9','internal_auto_insurance_v10','internal_auto_insurance_v11','internal_auto_insurance_v12','internal_auto_insurance_gmail_v1','internal_auto_insurance_gmail_v2','wcl_remail','converters_sams','converters_loans','converters_heloc','converters_auto','converters_roofing','converters_life','chw_choice','globe_choice','sams_choice','yahoo_family','auto_insurance_web','consumer_cellular','legacy_gp_gusa','legacy_gp_c3','legacy_gp_2tm','legacy_gp_sc','legacy_gp_pgp','legacy_gp_twc','legacy_gp_dms','legacy_gp_dm','legacy_gp_lp','legacy_gp_lo','legacy_gp_other'])) NOT VALID;
+			END IF;
+		END $$`},
 		{"sep07_partner_datasets_vertical_yahoo_family", `DO $$ BEGIN
 			IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='partner_datasets_vertical_check'
 				AND pg_get_constraintdef(oid) LIKE '%yahoo_family%') THEN

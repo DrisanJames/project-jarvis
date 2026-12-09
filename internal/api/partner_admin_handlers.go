@@ -2239,6 +2239,12 @@ var PartnerVerticals = []string{
 	// SFTP Plus vertical feeds (operator 2026-12-05): each vertical separated,
 	// tagged and mailed as its own programme (welcome + vertical offers).
 	"auto_insurance_web", "consumer_cellular",
+	// Legacy pre-MPP source-arm lanes (operator 2026-12-08): one dataset +
+	// vertical per code, drawn only by the SES pipeline producer's yahoo_family
+	// source run (agents/pipeline/legacy_gp.py).
+	"legacy_gp_gusa", "legacy_gp_c3", "legacy_gp_2tm", "legacy_gp_sc",
+	"legacy_gp_pgp", "legacy_gp_twc", "legacy_gp_dms", "legacy_gp_dm",
+	"legacy_gp_lp", "legacy_gp_lo", "legacy_gp_other",
 }
 
 // validVerticals is DERIVED from PartnerVerticals — never write to it and
