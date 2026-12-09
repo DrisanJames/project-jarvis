@@ -1130,8 +1130,20 @@ func (svc *MailingService) sendViaPMTAAPI(ctx context.Context, apiEndpoint, to, 
 		Email: to, FromName: fromName, FromEmail: fromEmail, ReplyTo: replyEmail, Subject: subject,
 		HTMLContent: htmlContent, TextContent: textContent, Headers: hdrs,
 	}, messageID, boundary)
-	if !kumoRouting { // Kumo re-renders after injection; the box signs instead
-		rfc822 = worker.AppDKIMSign(ctx, rfc822, fromEmail)
+	// Pass vmta in the JSON payload so PMTA routes to the correct pool.
+	// KumoMTA rejects the field — it routes off the X-Virtual-MTA content
+	// header already written above (kumoRouting).
+	vmta := ""
+	if !kumoRouting {
+		for _, hdrs := range extraHeaders {
+			if v, ok := hdrs["X-Virtual-MTA"]; ok && v != "" {
+				vmta = v
+				break
+			}
+		}
+		// Kumo re-renders after injection; the box signs instead. SES-relayed routes stay unsigned — the
+		// production rule (worker.AppDKIMSignRouted, esp_pmta_api.go), so a test send carries the same bytes.
+		rfc822 = worker.AppDKIMSignRouted(ctx, rfc822, fromEmail, vmta)
 	}
 
 	// PMTA injection API payload
@@ -1140,17 +1152,8 @@ func (svc *MailingService) sendViaPMTAAPI(ctx context.Context, apiEndpoint, to, 
 		"recipients":      []map[string]string{{"email": to}},
 		"content":         rfc822,
 	}
-
-	// Pass vmta in the JSON payload so PMTA routes to the correct pool.
-	// KumoMTA rejects the field — it routes off the X-Virtual-MTA content
-	// header already written above (kumoRouting).
-	if !kumoRouting {
-		for _, hdrs := range extraHeaders {
-			if vmta, ok := hdrs["X-Virtual-MTA"]; ok && vmta != "" {
-				payload["vmta"] = vmta
-				break
-			}
-		}
+	if vmta != "" {
+		payload["vmta"] = vmta
 	}
 
 	var body bytes.Buffer

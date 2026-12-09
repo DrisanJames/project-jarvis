@@ -98,9 +98,7 @@ func (s *PMTAAPISender) Send(ctx context.Context, msg *EmailMessage) (*SendResul
 	// render-only Inbox Score path so scored bytes == sent bytes).
 	boundary := fmt.Sprintf("=_%s", uuid.New().String()[:16])
 	rfc822 := BuildRFC822(msg, messageID, boundary)
-	if !s.headerRouting { // Kumo re-renders after injection; the box signs instead
-		rfc822 = AppDKIMSign(ctx, rfc822, msg.FromEmail) // RFC 8058: aligned signature over the list headers (app_dkim.go)
-	}
+	// App DKIM is applied below, once the VMTA is chosen: SES-relayed routes stay unsigned (AppDKIMSignRouted).
 
 	payload := map[string]interface{}{
 		"envelope_sender": msg.FromEmail,
@@ -168,6 +166,11 @@ func (s *PMTAAPISender) Send(ctx context.Context, msg *EmailMessage) (*SendResul
 			payload["content"] = "X-Virtual-MTA: " + routedVMTA + "\r\n" + rfc822
 		}
 		delete(payload, "vmta")
+	} else { // Kumo re-renders after injection; the box signs instead
+		// RFC 8058 aligned signature over the list headers (app_dkim.go) — direct PMTA lanes only. An SES-relayed
+		// route (vmta-<code>-ses, <code>-ses-pool, ses-relay*) stays unsigned: SES rewrites Message-ID (in h=) and
+		// declines open/click tracking on pre-signed mail (2026-12-09, brain #48957/#48958).
+		payload["content"] = AppDKIMSignRouted(ctx, rfc822, msg.FromEmail, routedVMTA)
 	}
 
 	var body bytes.Buffer

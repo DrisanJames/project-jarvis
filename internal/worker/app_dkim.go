@@ -34,6 +34,7 @@ import (
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/secretsmanager"
 	"github.com/emersion/go-msgauth/dkim"
+	"github.com/ignite/sparkpost-monitor/internal/engine"
 )
 
 // appDKIMHeaders is the signed set, in order; only headers present in the message are listed (signing an absent
@@ -99,6 +100,34 @@ func AppDKIMSign(ctx context.Context, content, fromEmail string) string {
 		return content
 	}
 	return defaultAppDKIM().sign(ctx, content, fromEmail)
+}
+
+// AppDKIMSignRouted is AppDKIMSign for a PMTA injection whose VMTA/pool is known. It returns content unchanged
+// when that route relays to AWS SES (engine.IsPMTARelayedToSES — the same "ses" pool/VMTA rule the accounting
+// ingest uses): SES replaces Message-ID, which is in h=, so the signature cannot verify downstream, and SES
+// declines to insert its open/click tracking into pre-signed mail. SES signs with the identity's Easy DKIM
+// (d=em.<apex>), which carries DMARC. Direct PMTA lanes (mta-*, nx/mk pools) keep the app signature.
+func AppDKIMSignRouted(ctx context.Context, content, fromEmail, vmta string) string {
+	if engine.IsPMTARelayedToSES(engine.AccountingRecord{VMTA: vmta}) {
+		return content
+	}
+	return AppDKIMSign(ctx, content, fromEmail)
+}
+
+// SetAppDKIMSecretsForTest swaps the process signer for one that reads keys from secrets (name -> JSON) and
+// returns the restore func. Tests only — other packages (internal/api's test-send path) cannot reach the
+// unexported signer.
+func SetAppDKIMSecretsForTest(secrets map[string]string) (restore func()) {
+	defaultAppDKIM()
+	prev := appDKIM
+	appDKIM = &appDKIMSigner{cache: map[string]*dkimKey{}, ttl: time.Minute,
+		get: func(_ context.Context, name string) (string, error) {
+			if v, ok := secrets[name]; ok {
+				return v, nil
+			}
+			return "", errors.New("ResourceNotFoundException")
+		}}
+	return func() { appDKIM = prev }
 }
 
 func (s *appDKIMSigner) sign(ctx context.Context, content, fromEmail string) string {
