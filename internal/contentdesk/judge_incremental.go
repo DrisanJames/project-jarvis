@@ -61,7 +61,13 @@ func (p *Pipeline) judgeIncremental(ctx context.Context, in PipelineInput, pkg P
 		fresh = append(fresh, r)
 		freshIdx = append(freshIdx, i)
 	}
-	items, u, err := p.judgeCall(ctx, in, judgeSystem, pkg, fresh, claims, kept)
+	// A re-judgment (prev set: a revise / trim / editor round) runs on the
+	// rejudge tier; the first judgment of a draft stays on the judge model.
+	tier := TierJudge
+	if prev != nil {
+		tier = TierRejudge
+	}
+	items, u, err := p.judgeCallTier(ctx, in, tier, judgeSystem, pkg, fresh, claims, kept)
 	if err != nil {
 		return nil, u, err
 	}

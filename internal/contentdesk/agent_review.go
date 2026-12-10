@@ -36,10 +36,22 @@ func AgentReviewEnabled() bool {
 }
 
 func (p *Pipeline) maxReviseRounds() int {
-	if p.MaxReviseRounds <= 0 {
-		return defaultReviseRounds
+	if p.MaxReviseRounds > 0 {
+		return p.MaxReviseRounds
 	}
-	return p.MaxReviseRounds
+	return ReviseRoundsFromEnv()
+}
+
+// EnvReviseRounds bounds the agent-review revise loop per assessment (1..5;
+// unset/invalid = 5). Operator 2026-12-09 spend cut: on 12-10, 44 of 52 revised
+// articles ran all 5 rounds; the trim, repair and editor pass still run after.
+const EnvReviseRounds = "CONTENT_DESK_REVISE_ROUNDS"
+
+func ReviseRoundsFromEnv() int {
+	if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv(EnvReviseRounds))); err == nil && v >= 1 && v <= defaultReviseRounds {
+		return v
+	}
+	return defaultReviseRounds
 }
 
 // assessment is one packaged revision with its checks.

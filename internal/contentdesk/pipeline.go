@@ -868,6 +868,14 @@ func (p *Pipeline) rederive(ctx context.Context, in PipelineInput, keys []resear
 
 // ── draft / package ─────────────────────────────────────────────────────
 
+// packageMaxTokens: the package is a transcription of a finished draft
+// (title, excerpt, meta, subject and preheader lines), so it runs without
+// thinking. 12-10 (Haiku 5.5, thinking on, max 4000): 9 of 305 package runs
+// failed "model output truncated at max_tokens" — each paid for, then the
+// whole article run failed and retried. Succeeded runs averaged 2,239 output
+// tokens, most of it thinking.
+const packageMaxTokens = 8000
+
 // draftMaxTokens: headroom for the article JSON (~3-4k tokens for a
 // 1,400-word draft). The 2026-09-11 truncations were NOT length: Sonnet 5
 // thinks by default and a 68k-char thinking block consumed the whole budget
@@ -905,7 +913,7 @@ func (p *Pipeline) packageStage(ctx context.Context, in PipelineInput, d draftRe
 		prompt = packageRevisePrompt(in, d, claims, prev, fix)
 	}
 	gen, err := p.LLM.Generate(ctx, GenerateRequest{OrgID: in.OrgID, Tier: TierLight, System: packageSystem,
-		Prompt: prompt, Schema: packageSchema(), MaxTokens: 4000})
+		Prompt: prompt, Schema: packageSchema(), MaxTokens: packageMaxTokens, NoThinking: true})
 	u := resultUsage(gen)
 	if err != nil {
 		return nil, u, err
@@ -1021,9 +1029,15 @@ const (
 // referenced lists sentences that already carry a judged reference, so the
 // judge does not flag them as unreferenced (incremental judgment).
 func (p *Pipeline) judgeCall(ctx context.Context, in PipelineInput, system string, pkg Package, refs []ClaimRef, claims map[string]Claim, referenced []ClaimRef) ([]JudgmentItem, Usage, error) {
+	return p.judgeCallTier(ctx, in, TierJudge, system, pkg, refs, claims, referenced)
+}
+
+// judgeCallTier is judgeCall on a chosen tier (TierRejudge for an incremental
+// re-judgment, judge_incremental.go).
+func (p *Pipeline) judgeCallTier(ctx context.Context, in PipelineInput, tier Tier, system string, pkg Package, refs []ClaimRef, claims map[string]Claim, referenced []ClaimRef) ([]JudgmentItem, Usage, error) {
 	var total Usage
 	for attempt := 1; ; attempt++ {
-		gen, err := p.LLM.Generate(ctx, GenerateRequest{OrgID: in.OrgID, Tier: TierJudge, System: system,
+		gen, err := p.LLM.Generate(ctx, GenerateRequest{OrgID: in.OrgID, Tier: tier, System: system,
 			Prompt: judgePrompt(pkg, refs, claims, referenced), Schema: judgmentSchema(), MaxTokens: judgeMaxTokens})
 		total.Add(resultUsage(gen))
 		if err != nil {

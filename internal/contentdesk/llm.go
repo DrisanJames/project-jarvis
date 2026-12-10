@@ -21,6 +21,13 @@ const (
 	EnvModelWrite        = "CONTENT_DESK_MODEL_WRITE"
 	EnvModelJudge        = "CONTENT_DESK_MODEL_JUDGE"
 	EnvModelLight        = "CONTENT_DESK_MODEL_LIGHT"
+	// EnvModelRejudge is the model for an incremental re-judgment: a revise /
+	// trim / editor round re-judges only the references whose sentence
+	// changed, against verdicts the JUDGE model already returned on the
+	// revision before. Unset = the judge model. Operator 2026-12-09 ("That is
+	// insane", spend cut): on 12-10 re-judgments were 321 of 391 judgment runs
+	// and $37.35 of the $48.90 judgment spend.
+	EnvModelRejudge = "CONTENT_DESK_MODEL_REJUDGE"
 	EnvDailyUSD          = "CONTENT_DESK_DAILY_USD"
 	EnvSimhashMaxHamming = "CONTENT_DESK_SIMHASH_MAX_HAMMING"
 
@@ -41,6 +48,8 @@ const (
 	TierWrite Tier = "write"
 	TierJudge Tier = "judge"
 	TierLight Tier = "light"
+	// TierRejudge: incremental re-judgment (falls back to the judge model).
+	TierRejudge Tier = "rejudge"
 )
 
 // ModelConfig is the resolved model per tier.
@@ -48,12 +57,19 @@ type ModelConfig struct {
 	Write string `json:"write"`
 	Judge string `json:"judge"`
 	Light string `json:"light"`
+	// Rejudge is the incremental re-judgment model; empty = Judge.
+	Rejudge string `json:"rejudge,omitempty"`
 }
 
 // For returns the model id for a tier.
 func (m ModelConfig) For(t Tier) string {
 	switch t {
 	case TierJudge:
+		return m.Judge
+	case TierRejudge:
+		if m.Rejudge != "" {
+			return m.Rejudge
+		}
 		return m.Judge
 	case TierLight:
 		return m.Light
@@ -70,10 +86,12 @@ func envOr(key, def string) string {
 
 // ModelsFromEnv resolves the three tiers.
 func ModelsFromEnv() ModelConfig {
+	judge := envOr(EnvModelJudge, DefaultModelJudge)
 	return ModelConfig{
-		Write: envOr(EnvModelWrite, DefaultModelWrite),
-		Judge: envOr(EnvModelJudge, DefaultModelJudge),
-		Light: envOr(EnvModelLight, DefaultModelLight),
+		Write:   envOr(EnvModelWrite, DefaultModelWrite),
+		Judge:   judge,
+		Light:   envOr(EnvModelLight, DefaultModelLight),
+		Rejudge: envOr(EnvModelRejudge, judge),
 	}
 }
 
@@ -108,30 +126,40 @@ func SimhashMaxHammingFromEnv() int {
 	return DefaultSimhashMaxHamming
 }
 
-// ModelPrice is USD per million tokens.
+// ModelPrice is USD per million tokens. CacheRead is the cache-hit multiplier
+// on the input price (0 = the standard 0.1). Small* is the price for a request
+// whose prompt (input + cache write + cache read) is at most SmallPromptMax
+// tokens, for models priced by prompt length (Haiku 5.5).
 type ModelPrice struct {
-	InPerMTok  float64 `json:"in_per_mtok"`
-	OutPerMTok float64 `json:"out_per_mtok"`
+	InPerMTok       float64 `json:"in_per_mtok"`
+	OutPerMTok      float64 `json:"out_per_mtok"`
+	CacheRead       float64 `json:"cache_read,omitempty"`
+	SmallPromptMax  int64   `json:"small_prompt_max,omitempty"`
+	SmallInPerMTok  float64 `json:"small_in_per_mtok,omitempty"`
+	SmallOutPerMTok float64 `json:"small_out_per_mtok,omitempty"`
 }
 
-// ModelPrices — list prices for the three configured defaults.
-// Exact ids win over the prefix match in PriceFor, so claude-opus-5-5 is
-// priced as itself, not as claude-opus-5. Haiku 5.5 is listed at its >100K-token
-// prompt rate ($0.50/$2.50; $0.10/$0.50 below 100K) so the ledger can only
-// over-count.
+// ModelPrices — list prices (platform.claude.com/docs/en/about-claude/pricing,
+// read 2026-12-10). Exact ids win over the prefix match in PriceFor, so
+// claude-opus-5-5 is priced as itself, not as claude-opus-5. Haiku 5.5 is
+// $0.10/$0.50 for prompts up to 100K tokens and $0.50/$2.50 above; until
+// 2026-12-10 the ledger charged every call the >100K rate (5x over-count on
+// safety + package: $3.88 recorded vs ~$0.78 billed on 12-10). Opus 5.5 and
+// Sonnet 5.5 cache hits are 0.05x.
 var ModelPrices = map[string]ModelPrice{
 	"claude-sonnet-5":   {InPerMTok: 2, OutPerMTok: 10},
-	"claude-sonnet-5-5": {InPerMTok: 2, OutPerMTok: 10},
+	"claude-sonnet-5-5": {InPerMTok: 2, OutPerMTok: 10, CacheRead: 0.05},
 	"claude-opus-5":     {InPerMTok: 5, OutPerMTok: 25},
-	"claude-opus-5-5":   {InPerMTok: 4, OutPerMTok: 20},
+	"claude-opus-5-5":   {InPerMTok: 4, OutPerMTok: 20, CacheRead: 0.05},
 	"claude-haiku-4-5":  {InPerMTok: 1, OutPerMTok: 5},
-	"claude-haiku-5-5":  {InPerMTok: 0.5, OutPerMTok: 2.5},
+	"claude-haiku-5-5": {InPerMTok: 0.5, OutPerMTok: 2.5,
+		SmallPromptMax: 100_000, SmallInPerMTok: 0.10, SmallOutPerMTok: 0.50},
 }
 
 // WebSearchUSDPerThousand is the web search list price.
 const WebSearchUSDPerThousand = 10.0
 
-// Cache multipliers on the input price (5-minute TTL write, read).
+// Cache multipliers on the input price (5-minute TTL write, default read).
 const (
 	cacheWriteMultiplier = 1.25
 	cacheReadMultiplier  = 0.1
@@ -161,8 +189,16 @@ func PriceFor(model string) ModelPrice {
 // CostUSD prices one response.
 func CostUSD(model string, input, cacheWrite, cacheRead, output, webSearches int64) float64 {
 	p := PriceFor(model)
-	in := float64(input) + cacheWriteMultiplier*float64(cacheWrite) + cacheReadMultiplier*float64(cacheRead)
-	return p.InPerMTok*in/1e6 + p.OutPerMTok*float64(output)/1e6 + WebSearchUSDPerThousand*float64(webSearches)/1000
+	inRate, outRate := p.InPerMTok, p.OutPerMTok
+	if p.SmallPromptMax > 0 && input+cacheWrite+cacheRead <= p.SmallPromptMax {
+		inRate, outRate = p.SmallInPerMTok, p.SmallOutPerMTok
+	}
+	readMul := cacheReadMultiplier
+	if p.CacheRead > 0 {
+		readMul = p.CacheRead
+	}
+	in := float64(input) + cacheWriteMultiplier*float64(cacheWrite) + readMul*float64(cacheRead)
+	return inRate*in/1e6 + outRate*float64(output)/1e6 + WebSearchUSDPerThousand*float64(webSearches)/1000
 }
 
 // CategoryAllowlist is the ONLY set of domains research may search or fetch
