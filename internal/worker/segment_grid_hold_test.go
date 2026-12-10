@@ -50,7 +50,7 @@ func newFullHoldWorker(t *testing.T, mock sqlmock.Sqlmock, w *SegmentGridWorker,
 	}
 	w.readerEnabledFn = func() bool { return true }
 	w.deltaSupportedFn = func() bool { return false } // full path
-	w.bucketFn = func(ctx context.Context, event string, windowDays int) ([]analytics.GridPair, error) {
+	w.bucketFn = func(ctx context.Context, event string, windowDays int, _ []string) ([]analytics.GridPair, error) {
 		out := make([]analytics.GridPair, len(ids))
 		for i, id := range ids {
 			out[i] = analytics.GridPair{SubscriberID: id, BrandApex: apex}

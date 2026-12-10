@@ -94,7 +94,7 @@ func TestBuildSegments_BootstrapFallsBackToFull(t *testing.T) {
 	w := NewSegmentGridWorker(db, nil)
 	stubDeltaSeams(w, map[string]gridDeltaState{segID: {snapshotDt: ""}}) // bootstrap
 	sub := uuid.New().String()
-	w.bucketFn = func(ctx context.Context, event string, windowDays int) ([]analytics.GridPair, error) {
+	w.bucketFn = func(ctx context.Context, event string, windowDays int, _ []string) ([]analytics.GridPair, error) {
 		return []analytics.GridPair{{SubscriberID: sub, BrandApex: "discountblog.com"}}, nil
 	}
 	w.diffFn = func(ctx context.Context, event string, windowDays int, baseDt, todayDt string) ([]analytics.GridDelta, error) {
@@ -170,7 +170,7 @@ func TestBuildSegments_DeltaPathMergesOnlyDiff(t *testing.T) {
 			{Op: "add", SubscriberID: uuid.New().String(), BrandApex: "otherbrand.com"}, // not ours
 		}, nil
 	}
-	w.bucketFn = func(ctx context.Context, event string, windowDays int) ([]analytics.GridPair, error) {
+	w.bucketFn = func(ctx context.Context, event string, windowDays int, _ []string) ([]analytics.GridPair, error) {
 		t.Fatal("delta path must never run the full bucket query")
 		return nil, nil
 	}
@@ -348,7 +348,7 @@ func TestBuildSegments_SevenDayReconcileForcesFull(t *testing.T) {
 		fullBuiltAt: nullTimeSQL(time.Now().UTC().Add(-8 * 24 * time.Hour)), // 8 days: reconcile due
 	}})
 	sub := uuid.New().String()
-	w.bucketFn = func(ctx context.Context, event string, windowDays int) ([]analytics.GridPair, error) {
+	w.bucketFn = func(ctx context.Context, event string, windowDays int, _ []string) ([]analytics.GridPair, error) {
 		return []analytics.GridPair{{SubscriberID: sub, BrandApex: "discountblog.com"}}, nil
 	}
 	w.diffFn = func(ctx context.Context, event string, windowDays int, baseDt, todayDt string) ([]analytics.GridDelta, error) {
@@ -410,7 +410,7 @@ func TestBuildSegments_DiffFailureAppliesNothing(t *testing.T) {
 		t.Fatal("a failed diff must not fall back to a full swap mid-pass")
 		return nil
 	}
-	w.bucketFn = func(ctx context.Context, event string, windowDays int) ([]analytics.GridPair, error) {
+	w.bucketFn = func(ctx context.Context, event string, windowDays int, _ []string) ([]analytics.GridPair, error) {
 		t.Fatal("no full bucket query for a delta segment")
 		return nil, nil
 	}
@@ -466,7 +466,7 @@ func TestBuildSegments_DeltaKillSwitchForcesFull(t *testing.T) {
 		return nil, nil
 	}
 	sub := uuid.New().String()
-	w.bucketFn = func(ctx context.Context, event string, windowDays int) ([]analytics.GridPair, error) {
+	w.bucketFn = func(ctx context.Context, event string, windowDays int, _ []string) ([]analytics.GridPair, error) {
 		return []analytics.GridPair{{SubscriberID: sub, BrandApex: "discountblog.com"}}, nil
 	}
 	swapCalled := false

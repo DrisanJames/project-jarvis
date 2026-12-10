@@ -77,6 +77,7 @@ import (
 	"log"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -493,7 +494,7 @@ type SegmentGridWorker struct {
 	redis *redis.Client
 
 	// Test seams — default to the real implementations in NewSegmentGridWorker.
-	bucketFn        func(ctx context.Context, event string, windowDays int) ([]analytics.GridPair, error)
+	bucketFn        func(ctx context.Context, event string, windowDays int, apexes []string) ([]analytics.GridPair, error)
 	resolveFn       func(ctx context.Context, ids []string, seedListIDs []string) (map[string]gridSubscriber, error)
 	swapFn          func(ctx context.Context, segmentID string, members []gridMember) error
 	nowFn           func() time.Time
@@ -1118,18 +1119,38 @@ func (w *SegmentGridWorker) buildSegments(ctx context.Context, need []gridSegmen
 
 	// ---- FULL-path bucket fetches — one Athena query per distinct bucket
 	// still needed by at least one full-path segment.
-	fullBuckets := map[bucketKey]bool{}
+	//
+	// Each read is scoped to the apexes of the segments that need it
+	// (2026-12-09: the unscoped all-brand open/60d read measured 2,210,674
+	// pairs — 491,288 of them on non-grid apexes — and tripped the 2M cap,
+	// failing all 16 legacy '<CODE> 60D Openers' cells). A cell only ever
+	// reads its own apex's slice, so the scope changes no membership.
+	// DISABLE_SEGMENT_GRID_BUCKET_APEX_SCOPE=true restores the unscoped read.
+	fullBuckets := map[bucketKey]map[string]bool{}
 	for _, s := range need {
 		if !paths[s.spec.ID].delta {
-			fullBuckets[bucketKey{s.spec.Event, s.spec.WindowDays}] = true
+			bk := bucketKey{s.spec.Event, s.spec.WindowDays}
+			if fullBuckets[bk] == nil {
+				fullBuckets[bk] = map[string]bool{}
+			}
+			fullBuckets[bk][s.spec.BrandApex] = true
 		}
 	}
+	scopeApexes := os.Getenv("DISABLE_SEGMENT_GRID_BUCKET_APEX_SCOPE") != "true"
 	buckets := map[bucketKey]map[string][]string{} // key → brandApex → subscriber ids
-	for bk := range fullBuckets {
+	for bk, apexSet := range fullBuckets {
 		if ctx.Err() != nil {
 			return false, built, skipped, failed
 		}
-		pairs, err := w.bucketFn(ctx, bk.event, bk.window)
+		var apexes []string
+		if scopeApexes {
+			apexes = make([]string, 0, len(apexSet))
+			for a := range apexSet {
+				apexes = append(apexes, a)
+			}
+			sort.Strings(apexes)
+		}
+		pairs, err := w.bucketFn(ctx, bk.event, bk.window, apexes)
 		if err != nil {
 			// The bucket's FULL segments all fail; the circuit counts ONE
 			// fault per bucket (an Athena outage must not instantly trip on

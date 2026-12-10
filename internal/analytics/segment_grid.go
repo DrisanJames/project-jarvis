@@ -29,17 +29,27 @@ package analytics
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
 // gridBucketMaxPairs caps how many (subscriber_id, brand) pairs one bucket
-// read may page back through GetQueryResults. The daily union measures
-// ~200-500k pairs; beyond 2M something upstream is wrong (e.g. a brand
-// column regression fanning pairs out) and the caller must fail the pass
-// rather than grind pagination forever.
+// QUERY may page back through GetQueryResults. The cap is per query, and a
+// query is scoped to the grid's apexes (see BuildEngagementGridBucket): an
+// over-cap read with more than one apex is split in half and re-read, so the
+// cap only fails a pass when ONE apex alone exceeds it — the brand-column
+// fan-out regression it exists to catch (the largest single apex measured
+// 2026-12-09 is 186,714 pairs, open/60d).
+//
+// Measured 2026-12-09 (Athena, open/60d, apex-folded): 2,210,674 pairs over
+// 40 apexes — 1,719,386 of them on the 27 grid apexes (1,567,580 on the 16 legacy), 491,288 on non-grid
+// apexes (wcl-online 144,916 · mdeitz 114,073 · ttinc 94,020 · ufotv 81,801
+// · getmecoupons 33,349 · …). The unscoped all-apex read crossed 2M after
+// the 11-27 apex fold and failed every full-path '<CODE> 60D Openers' cell.
 const gridBucketMaxPairs = 2_000_000
 
 // GridPair is one distinct (subscriber, brand-apex) engagement pair.
@@ -55,10 +65,37 @@ type GridPair struct {
 // a string compare on event_at is not). All three are computed by
 // BuildEngagementGridBucket and re-validated here so the SQL shape is
 // unit-testable without an Athena client or a clock.
-func buildGridBucketSQL(event, fromDt, toDt string, fromEpochMs int64) (string, error) {
+//
+// apexes scopes the read to the grid cells that need it. Empty = every brand
+// (the pre-2026-12-09 shape). Each apex is dottedRe-validated and the filter
+// is on the SAME brand expression the SELECT emits (the apex fold, or raw
+// brand under the fold's kill switch), so a pair is kept iff its emitted
+// brand is one of the apexes.
+func buildGridBucketSQL(event, fromDt, toDt string, fromEpochMs int64, apexes []string) (string, error) {
 	sel, err := buildGridPairsSelect(event, fromDt, toDt, fromEpochMs)
 	if err != nil {
 		return "", err
+	}
+	if len(apexes) > 0 {
+		lits := make([]string, 0, len(apexes))
+		for _, a := range apexes {
+			a = strings.ToLower(strings.TrimSpace(a))
+			if !dottedRe.MatchString(a) {
+				return "", fmt.Errorf("invalid apex %q", a)
+			}
+			lits = append(lits, sqlStr(a))
+		}
+		brandExpr := gridApexExpr
+		if gridApexBrandDisabled() {
+			brandExpr = "brand"
+		}
+		filter := " AND " + brandExpr + " IN (" + strings.Join(lits, ",") + ")"
+		const groupBy = " GROUP BY "
+		i := strings.LastIndex(sel, groupBy)
+		if i < 0 {
+			return "", fmt.Errorf("grid pairs select has no GROUP BY")
+		}
+		sel = sel[:i] + filter + sel[i:]
 	}
 	return sel + " LIMIT " + strconv.Itoa(gridBucketMaxPairs+1), nil
 }
@@ -120,27 +157,60 @@ func gridApexBrandDisabled() bool {
 	return os.Getenv("DISABLE_SEGMENT_GRID_APEX_BRAND") == "true"
 }
 
+// errGridBucketOverCap marks a bucket query that hit gridBucketMaxPairs.
+var errGridBucketOverCap = errors.New("grid bucket over cap")
+
 // BuildEngagementGridBucket returns the distinct (subscriber_id, brand)
-// pairs for one engagement event over the trailing window. WindowDays is
-// clamped to [1,120] like every other window in this package.
-func (r *Reader) BuildEngagementGridBucket(ctx context.Context, event string, windowDays int) ([]GridPair, error) {
+// pairs for one engagement event over the trailing window, restricted to
+// apexes (empty = every brand). WindowDays is clamped to [1,120] like every
+// other window in this package.
+//
+// Over-cap handling: a read that exceeds gridBucketMaxPairs with more than
+// one apex is split into two halves and each half re-read (recursively), so
+// a bucket larger than the cap is paged as disjoint apex partitions instead
+// of failing. A single apex over the cap still fails — that is the fan-out
+// regression the cap guards. The common case (under cap) costs exactly one
+// Athena scan, as before.
+func (r *Reader) BuildEngagementGridBucket(ctx context.Context, event string, windowDays int, apexes []string) ([]GridPair, error) {
 	windowDays = ClampSegmentWindowDays(windowDays)
 	now := time.Now().UTC()
 	from := now.AddDate(0, 0, -windowDays)
 	toDt := now.Format("2006-01-02")
 	fromDt := from.Format("2006-01-02")
+	run := func(ctx context.Context, sql string) ([][]string, error) {
+		_, rows, err := r.runQuery(ctx, sql)
+		return rows, err
+	}
+	return buildGridBucketPartitioned(ctx, run, event, windowDays, fromDt, toDt, from.UnixMilli(), apexes)
+}
 
-	sql, err := buildGridBucketSQL(event, fromDt, toDt, from.UnixMilli())
+// buildGridBucketPartitioned is the clock- and client-free core of
+// BuildEngagementGridBucket (unit-testable with a fake run).
+func buildGridBucketPartitioned(ctx context.Context, run func(context.Context, string) ([][]string, error),
+	event string, windowDays int, fromDt, toDt string, fromEpochMs int64, apexes []string) ([]GridPair, error) {
+	sql, err := buildGridBucketSQL(event, fromDt, toDt, fromEpochMs, apexes)
 	if err != nil {
 		return nil, err
 	}
-	_, rows, err := r.runQuery(ctx, sql)
+	rows, err := run(ctx, sql)
 	if err != nil {
 		return nil, err
 	}
 	if len(rows) > gridBucketMaxPairs {
-		return nil, fmt.Errorf("grid bucket %s/%dd exceeds %d pairs — refusing to page an unbounded result",
-			event, windowDays, gridBucketMaxPairs)
+		if len(apexes) > 1 {
+			mid := len(apexes) / 2
+			left, err := buildGridBucketPartitioned(ctx, run, event, windowDays, fromDt, toDt, fromEpochMs, apexes[:mid])
+			if err != nil {
+				return nil, err
+			}
+			right, err := buildGridBucketPartitioned(ctx, run, event, windowDays, fromDt, toDt, fromEpochMs, apexes[mid:])
+			if err != nil {
+				return nil, err
+			}
+			return append(left, right...), nil
+		}
+		return nil, fmt.Errorf("grid bucket %s/%dd %v exceeds %d pairs — refusing to page an unbounded result: %w",
+			event, windowDays, apexes, gridBucketMaxPairs, errGridBucketOverCap)
 	}
 	out := make([]GridPair, 0, len(rows))
 	for _, row := range rows {
@@ -154,10 +224,10 @@ func (r *Reader) BuildEngagementGridBucket(ctx context.Context, event string, wi
 
 // BuildEngagementGridBucket runs against the global reader. Returns
 // errDisabled when the reader is not configured.
-func BuildEngagementGridBucket(ctx context.Context, event string, windowDays int) ([]GridPair, error) {
+func BuildEngagementGridBucket(ctx context.Context, event string, windowDays int, apexes []string) ([]GridPair, error) {
 	r := getReader()
 	if r == nil {
 		return nil, errDisabled
 	}
-	return r.BuildEngagementGridBucket(ctx, event, windowDays)
+	return r.BuildEngagementGridBucket(ctx, event, windowDays, apexes)
 }

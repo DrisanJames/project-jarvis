@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -175,7 +176,7 @@ func TestTick_NonLeaderRunsNothing(t *testing.T) {
 	w := NewSegmentGridWorker(db, nil)
 	// Force the daily pass to be DUE so a leadership regression would run it.
 	w.nowFn = func() time.Time { return time.Date(2026, 8, 21, 7, 0, 0, 0, time.UTC) }
-	w.bucketFn = func(ctx context.Context, event string, windowDays int) ([]analytics.GridPair, error) {
+	w.bucketFn = func(ctx context.Context, event string, windowDays int, _ []string) ([]analytics.GridPair, error) {
 		t.Fatal("non-leader must never query the lake")
 		return nil, nil
 	}
@@ -246,7 +247,9 @@ func TestRunDailyPass_CircuitOpensAfterConsecutiveFailures(t *testing.T) {
 
 	w := NewSegmentGridWorker(db, nil)
 	w.readerEnabledFn = func() bool { return true }
-	w.bucketFn = func(ctx context.Context, event string, windowDays int) ([]analytics.GridPair, error) {
+	var gotApexes []string
+	w.bucketFn = func(ctx context.Context, event string, windowDays int, apexes []string) ([]analytics.GridPair, error) {
+		gotApexes = apexes
 		pairs := make([]analytics.GridPair, 0, 5)
 		for i := 0; i < 5; i++ {
 			pairs = append(pairs, analytics.GridPair{
@@ -270,6 +273,12 @@ func TestRunDailyPass_CircuitOpensAfterConsecutiveFailures(t *testing.T) {
 	}
 
 	w.runDailyPass(context.Background())
+
+	// The bucket read is scoped to exactly the apexes of the segments that
+	// need it, sorted (2026-12-09 lake-grid-full fix).
+	if want := "brand0.com,brand1.com,brand2.com,brand3.com,brand4.com"; strings.Join(gotApexes, ",") != want {
+		t.Fatalf("bucket apex scope = %v, want %s", gotApexes, want)
+	}
 
 	if swapCalls != segmentGridCircuitLimit {
 		t.Fatalf("circuit must stop the pass after %d consecutive failures; %d builds were attempted",
@@ -339,7 +348,7 @@ func TestRunDailyPass_DeltaSkipWritesLedgerRowAndNoSwap(t *testing.T) {
 	for i := range subIDs {
 		subIDs[i] = uuid.New().String()
 	}
-	w.bucketFn = func(ctx context.Context, event string, windowDays int) ([]analytics.GridPair, error) {
+	w.bucketFn = func(ctx context.Context, event string, windowDays int, _ []string) ([]analytics.GridPair, error) {
 		pairs := make([]analytics.GridPair, len(subIDs))
 		for i, id := range subIDs {
 			pairs[i] = analytics.GridPair{SubscriberID: id, BrandApex: "discountblog.com"}
@@ -415,7 +424,7 @@ func TestRunDailyPass_FreshSegmentsAreNotRebuilt(t *testing.T) {
 
 	w := NewSegmentGridWorker(db, nil)
 	w.readerEnabledFn = func() bool { return true }
-	w.bucketFn = func(ctx context.Context, event string, windowDays int) ([]analytics.GridPair, error) {
+	w.bucketFn = func(ctx context.Context, event string, windowDays int, _ []string) ([]analytics.GridPair, error) {
 		t.Fatal("a fresh segment must not trigger a lake scan")
 		return nil, nil
 	}

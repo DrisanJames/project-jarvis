@@ -250,7 +250,7 @@ func TestRunDailyPass_EnvScheduleRebuildsBuildsOlderThanTheTarget(t *testing.T) 
 		w.readerEnabledFn = func() bool { return true }
 		w.deltaSupportedFn = func() bool { return false }
 		w.priorityFn = nil
-		w.bucketFn = func(ctx context.Context, event string, windowDays int) ([]analytics.GridPair, error) {
+		w.bucketFn = func(ctx context.Context, event string, windowDays int, _ []string) ([]analytics.GridPair, error) {
 			return []analytics.GridPair{{SubscriberID: "11111111-1111-1111-1111-111111111111", BrandApex: "discountblog.com"}}, nil
 		}
 		w.resolveFn = func(ctx context.Context, ids []string, seeds []string) (map[string]gridSubscriber, error) {
