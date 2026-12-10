@@ -2292,6 +2292,25 @@ func buildPMTAWaveSpecs(campaignID string, plan pmtaNormalizedPlan, recipientCou
 		}
 	}
 
+	// A window that holds fewer slots than maxWaves (minWavesPerISP forces 4 even when
+	// only 3 cadence slots fit) leaves people planned but never waved: they stay
+	// 'selected' and are silently never mailed (2026-12-09 legacy GP: 42-minute window,
+	// 3,409 of 16,176). Spread the remainder over the waves that did fit — it stays inside
+	// the operator's window and never adds a slot past it.
+	if remaining > 0 && len(waves) > 0 {
+		for i := 0; remaining > 0; i = (i + 1) % len(waves) {
+			add := (remaining + len(waves) - 1) / len(waves)
+			if add > remaining {
+				add = remaining
+			}
+			waves[i].PlannedRecipients += add
+			if waves[i].BatchSize < waves[i].PlannedRecipients {
+				waves[i].BatchSize = waves[i].PlannedRecipients
+			}
+			remaining -= add
+		}
+	}
+
 	// If somehow no waves were generated, create a throttled fallback
 	// spread across the default window — NEVER a single blast.
 	if len(waves) == 0 {
