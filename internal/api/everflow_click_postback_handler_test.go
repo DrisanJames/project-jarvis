@@ -623,3 +623,38 @@ func TestIsCPCPayout(t *testing.T) {
 		assert.Equal(t, c.want, got, "isCPCPayout(%q)", c.in)
 	}
 }
+
+// TestClickPostback_ConversionEvent_ResolvesOfferViaSub3 pins the 2026-12-10
+// fix: a conversion on the click endpoint whose Everflow id matches NO
+// mailing_offers row (Liberty: postback 338, row 1090; Globe 342 before its
+// row carried the id) must still write the 'converted' suppression against the
+// offer of the campaign in sub3. Before the fix the branch resolved by
+// Everflow id only, wrote nothing, and converters kept being mailed.
+func TestClickPostback_ConversionEvent_ResolvesOfferViaSub3(t *testing.T) {
+	h, mock := newClickPostbackHandler(t)
+
+	const unmappedEF = "338"
+
+	// Dictionary gate → not mapped (no drip to stop).
+	mock.ExpectQuery(`FROM mailing_offer_journey_map`).
+		WithArgs(unmappedEF).
+		WillReturnRows(sqlmock.NewRows([]string{"exists"}))
+
+	// sub3 → campaign's offer.
+	mock.ExpectQuery(`SELECT offer_id FROM mailing_campaigns WHERE id`).
+		WithArgs(testCamID).
+		WillReturnRows(sqlmock.NewRows([]string{"offer_id"}).AddRow(testOfferUUID))
+
+	// Converted suppression on THAT offer.
+	mock.ExpectExec(`INSERT INTO mailing_offer_suppressions`).
+		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), testOfferUUID, testSubID, "txn-lm").
+		WillReturnResult(sqlmock.NewResult(1, 1))
+
+	rec := clickGET(t, h, "sub1="+testSubID+"&sub3="+testCamID+"&offer_id="+unmappedEF+"&event=conversion&transaction_id=txn-lm")
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	resp := decodeClickResp(t, rec)
+	assert.Equal(t, "skipped", resp["status"])
+	assert.Equal(t, "offer_not_in_dictionary", resp["reason"])
+	require.NoError(t, mock.ExpectationsWereMet())
+}

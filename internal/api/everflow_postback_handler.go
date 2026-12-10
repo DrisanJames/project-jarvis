@@ -145,17 +145,7 @@ func (h *EverflowPostbackHandler) HandlePostback(w http.ResponseWriter, r *http.
 	// Resolve the internal offer UUID (campaign → mailing_offers). This stays
 	// NULL for most click-drip offers, which have no mailing_offers row — that
 	// is expected and MUST NOT short-circuit the click-drip exit below.
-	var offerID uuid.UUID
-	if campaignID != uuid.Nil {
-		h.db.QueryRowContext(ctx,
-			`SELECT offer_id FROM mailing_campaigns WHERE id=$1 AND offer_id IS NOT NULL`,
-			campaignID).Scan(&offerID)
-	}
-	if offerID == uuid.Nil && efOfferID != "" {
-		h.db.QueryRowContext(ctx,
-			`SELECT id FROM mailing_offers WHERE everflow_offer_id=$1 LIMIT 1`,
-			efOfferID).Scan(&offerID)
-	}
+	offerID := resolveConvertedOfferUUID(ctx, h.db, campaignID, efOfferID)
 
 	// (1) Converted-suppression. Preserve the existing behaviour for ANY offer
 	//     with a resolvable internal UUID (dictionary or not) — the suppression
@@ -356,6 +346,33 @@ func parsePostbackPayout(r *http.Request) float64 {
 		}
 	}
 	return 0
+}
+
+// resolveConvertedOfferUUID resolves the internal mailing_offers id a
+// conversion (or click) belongs to: the campaign that drove it (sub3 →
+// mailing_campaigns.offer_id) first, then the offer row carrying the Everflow
+// id. Shared by the conversion postback and the click endpoint's conversion
+// branch. Before 2026-12-10 the click endpoint resolved by Everflow id ONLY, so
+// any offer whose row lacks (or carries a different) everflow_offer_id —
+// Liberty (postbacks say 338, row says 1090), Globe (342/346 unset until
+// 12-10) — never got a 'converted' suppression row and converters kept being
+// mailed the offer they bought. uuid.Nil when neither resolves.
+func resolveConvertedOfferUUID(ctx context.Context, db *sql.DB, campaignID uuid.UUID, efOfferID string) uuid.UUID {
+	var offerID uuid.UUID
+	if db == nil {
+		return offerID
+	}
+	if campaignID != uuid.Nil {
+		db.QueryRowContext(ctx,
+			`SELECT offer_id FROM mailing_campaigns WHERE id=$1 AND offer_id IS NOT NULL`,
+			campaignID).Scan(&offerID)
+	}
+	if offerID == uuid.Nil && strings.TrimSpace(efOfferID) != "" {
+		db.QueryRowContext(ctx,
+			`SELECT id FROM mailing_offers WHERE everflow_offer_id=$1 LIMIT 1`,
+			strings.TrimSpace(efOfferID)).Scan(&offerID)
+	}
+	return offerID
 }
 
 // writeConvertedSuppression inserts a 'converted' suppression row keyed by

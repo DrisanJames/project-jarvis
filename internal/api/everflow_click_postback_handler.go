@@ -200,11 +200,10 @@ func (h *EverflowClickPostbackHandler) HandleClickPostback(w http.ResponseWriter
 		if exErr != nil {
 			log.Printf("[EverflowClickPostback] ERROR conversion exit: %v", exErr)
 		}
-		// Suppress on a resolvable internal offer so future clicks short-circuit.
-		var offerUUID uuid.UUID
-		h.db.QueryRowContext(ctx,
-			`SELECT id FROM mailing_offers WHERE everflow_offer_id=$1 LIMIT 1`,
-			in.EverflowOfferID).Scan(&offerUUID)
+		// Suppress on a resolvable internal offer so future clicks short-circuit
+		// and the planner drops the converter. sub3 (campaign) first, then the
+		// Everflow id — the same resolution the conversion postback uses.
+		offerUUID := resolveConvertedOfferUUID(ctx, h.db, in.campaignID, in.EverflowOfferID)
 		if offerUUID != uuid.Nil {
 			if err := writeConvertedSuppression(ctx, h.db,
 				"00000000-0000-0000-0000-000000000001", offerUUID, in.subscriberID, in.TransactionID); err != nil {
@@ -249,10 +248,7 @@ func (h *EverflowClickPostbackHandler) HandleClickPostback(w http.ResponseWriter
 	}
 
 	// Resolve internal offer UUID (for suppression lookup) — non-fatal if missing.
-	var offerUUID uuid.UUID
-	h.db.QueryRowContext(ctx,
-		`SELECT id FROM mailing_offers WHERE everflow_offer_id=$1 LIMIT 1`,
-		in.EverflowOfferID).Scan(&offerUUID)
+	offerUUID := resolveConvertedOfferUUID(ctx, h.db, in.campaignID, in.EverflowOfferID)
 
 	// Skip if subscriber has already converted on this offer.
 	if offerUUID != uuid.Nil {
