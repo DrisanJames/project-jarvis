@@ -17,17 +17,17 @@ import (
 // Environment. CONTENT_DESK_ENABLED defaults OFF: with it unset no model is
 // ever called and the worker never claims a run.
 const (
-	EnvEnabled           = "CONTENT_DESK_ENABLED"
-	EnvModelWrite        = "CONTENT_DESK_MODEL_WRITE"
-	EnvModelJudge        = "CONTENT_DESK_MODEL_JUDGE"
-	EnvModelLight        = "CONTENT_DESK_MODEL_LIGHT"
+	EnvEnabled    = "CONTENT_DESK_ENABLED"
+	EnvModelWrite = "CONTENT_DESK_MODEL_WRITE"
+	EnvModelJudge = "CONTENT_DESK_MODEL_JUDGE"
+	EnvModelLight = "CONTENT_DESK_MODEL_LIGHT"
 	// EnvModelRejudge is the model for an incremental re-judgment: a revise /
 	// trim / editor round re-judges only the references whose sentence
 	// changed, against verdicts the JUDGE model already returned on the
 	// revision before. Unset = the judge model. Operator 2026-12-09 ("That is
 	// insane", spend cut): on 12-10 re-judgments were 321 of 391 judgment runs
 	// and $37.35 of the $48.90 judgment spend.
-	EnvModelRejudge = "CONTENT_DESK_MODEL_REJUDGE"
+	EnvModelRejudge      = "CONTENT_DESK_MODEL_REJUDGE"
 	EnvDailyUSD          = "CONTENT_DESK_DAILY_USD"
 	EnvSimhashMaxHamming = "CONTENT_DESK_SIMHASH_MAX_HAMMING"
 
