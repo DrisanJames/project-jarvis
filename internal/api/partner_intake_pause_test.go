@@ -28,6 +28,14 @@ import (
 // paused_emergency. expectedSQL is unused — the contract is on the text.
 func intakeGateMatcher(t *testing.T) sqlmock.QueryMatcher {
 	return sqlmock.QueryMatcherFunc(func(_ string, actual string) error {
+		// The key's last_used_at bump (partner_api_key_middleware.go
+		// bumpLastUsed) runs in its own goroutine after the gate has decided;
+		// it is not an intake gate. Checking it raced the test's end: when the
+		// goroutine won, the gate contract failed on an UPDATE that never reads
+		// a dataset flag (deploy gate 2026-12-10, twice; passes when it loses).
+		if strings.Contains(actual, "UPDATE partner_api_keys SET last_used_at") {
+			return nil
+		}
 		if strings.Contains(actual, "paused_emergency") {
 			t.Errorf("intake gate must not read paused_emergency (the SENDING pause):\n%s", actual)
 		}
