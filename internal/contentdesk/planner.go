@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -106,6 +107,35 @@ type PlannerSite struct {
 	LastBrief time.Time // zero = never briefed
 	InFlight  int       // articles in drafting
 	Questions []string  // existing reader questions, newest first
+	// Runway is the site's article stock: articles live_confirmed in the last
+	// plannerRunwayDays. The planner briefs the LOWEST-runway site first
+	// (operator 2026-12-09: prioritise the low-runway brands), then the
+	// least recently briefed. CONTENT_DESK_PLANNER_ORDER=lru restores the old
+	// least-recently-briefed-only order.
+	Runway int
+}
+
+// EnvPlannerOrder selects the planner's site order: "runway" (default) or "lru".
+const EnvPlannerOrder = "CONTENT_DESK_PLANNER_ORDER"
+
+// plannerRunwayDays is the window PlannerSites counts live articles over.
+const plannerRunwayDays = 30
+
+// orderPlannerSites sorts one org's sites in planner order: lowest runway
+// first, then least recently briefed, then domain (stable). "lru" mode skips
+// the runway key.
+func orderPlannerSites(sites []PlannerSite) {
+	lru := strings.EqualFold(strings.TrimSpace(os.Getenv(EnvPlannerOrder)), "lru")
+	sort.SliceStable(sites, func(i, j int) bool {
+		a, b := sites[i], sites[j]
+		if !lru && a.Runway != b.Runway {
+			return a.Runway < b.Runway
+		}
+		if !a.LastBrief.Equal(b.LastBrief) {
+			return a.LastBrief.Before(b.LastBrief)
+		}
+		return a.Domain < b.Domain
+	})
 }
 
 // SiteCategory resolves a site's desk category; "" = the planner skips it.
@@ -172,7 +202,8 @@ func (pl *Planner) Plan(ctx context.Context, maxInFlight int) (int, error) {
 		if queued, err := pl.Store.QueuedArticles(ctx, org); err != nil || queued >= maxInFlight {
 			continue
 		}
-		for _, st := range byOrg[org] { // least recently briefed first
+		orderPlannerSites(byOrg[org])
+		for _, st := range byOrg[org] { // lowest runway, then least recently briefed
 			cat := SiteCategory(st.Site)
 			if cat == "" || st.InFlight > 0 || pl.Now().Sub(st.LastBrief) < PlannerSiteGap() {
 				continue
@@ -368,7 +399,8 @@ func (s *Store) PlannerSites(ctx context.Context) ([]PlannerSite, error) {
 		SELECT s.org_id, `+prefixCols("s.", siteCols)+`,
 			COALESCE(max(b.created_at), 'epoch'::timestamptz),
 			count(a.id) FILTER (WHERE a.status = 'drafting'),
-			COALESCE(array_agg(b.reader_question ORDER BY b.created_at DESC) FILTER (WHERE b.id IS NOT NULL), '{}')
+			COALESCE(array_agg(b.reader_question ORDER BY b.created_at DESC) FILTER (WHERE b.id IS NOT NULL), '{}'),
+			count(a.id) FILTER (WHERE a.status = 'live_confirmed' AND a.updated_at > NOW() - make_interval(days => `+strconv.Itoa(plannerRunwayDays)+`))
 		FROM content_sites s
 		LEFT JOIN content_briefs b ON b.site_id = s.id AND b.org_id = s.org_id
 		LEFT JOIN content_articles a ON a.brief_id = b.id
@@ -384,7 +416,7 @@ func (s *Store) PlannerSites(ctx context.Context) ([]PlannerSite, error) {
 		var ps PlannerSite
 		var voice, cats, adapter []byte
 		if err := rows.Scan(&ps.OrgID, &ps.ID, &ps.BrandCode, &ps.Domain, &ps.Surface, &ps.Enabled, &voice, &cats, &adapter,
-			&ps.LastBrief, &ps.InFlight, pq.Array(&ps.Questions)); err != nil {
+			&ps.LastBrief, &ps.InFlight, pq.Array(&ps.Questions), &ps.Runway); err != nil {
 			return nil, err
 		}
 		ps.Voice, ps.Categories, ps.Adapter = voice, cats, adapter

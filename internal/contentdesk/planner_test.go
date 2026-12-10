@@ -159,3 +159,54 @@ func TestSiteCategory_SiteColumnWinsOverDefault(t *testing.T) {
 		}
 	}
 }
+
+// Operator 2026-12-09: the planner briefs the lowest-runway site first, then
+// the least recently briefed; CONTENT_DESK_PLANNER_ORDER=lru restores LRU only.
+func TestPlanner_LowestRunwayFirstThenLeastRecentlyBriefed(t *testing.T) {
+	old := plannerNow.Add(-30 * 24 * time.Hour)
+	mk := func() []PlannerSite {
+		return []PlannerSite{
+			{OrgID: "o", Site: Site{ID: "s-stocked-old", Domain: "historythinking.com"}, LastBrief: old, Runway: 6},
+			{OrgID: "o", Site: Site{ID: "s-empty-newer", Domain: "discountblog.com"}, LastBrief: old.Add(time.Hour), Runway: 0},
+			{OrgID: "o", Site: Site{ID: "s-empty-older", Domain: "myownhealth.net"}, LastBrief: old.Add(-time.Hour), Runway: 0},
+		}
+	}
+	sites := mk()
+	orderPlannerSites(sites)
+	got := []string{sites[0].ID, sites[1].ID, sites[2].ID}
+	want := []string{"s-empty-older", "s-empty-newer", "s-stocked-old"}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("runway order = %v, want %v", got, want)
+		}
+	}
+	t.Setenv(EnvPlannerOrder, "lru")
+	sites = mk()
+	orderPlannerSites(sites)
+	if sites[0].ID != "s-empty-older" || sites[1].ID != "s-stocked-old" || sites[2].ID != "s-empty-newer" {
+		t.Fatalf("lru order = %s %s %s", sites[0].ID, sites[1].ID, sites[2].ID)
+	}
+}
+
+func TestPlanner_FilesForTheLowestRunwaySite(t *testing.T) {
+	old := plannerNow.Add(-30 * 24 * time.Hour)
+	t.Setenv(EnvPlannerPerDay, "5")
+	t.Setenv(EnvPlannerSiteGapHours, "120")
+	t.Setenv(EnvDailyUSD, "75")
+	st := &fakePlannerStore{spent: 1, sites: []PlannerSite{
+		{OrgID: "o", Site: Site{ID: "s-stocked", Domain: "myrepairdiy.com"}, LastBrief: old, Runway: 9},
+		{OrgID: "o", Site: Site{ID: "s-low", Domain: "myownhealth.net"}, LastBrief: plannerNow.Add(-121 * time.Hour), Runway: 1},
+		{OrgID: "o", Site: Site{ID: "s-gap", Domain: "discountblog.com"}, LastBrief: plannerNow.Add(-119 * time.Hour), Runway: 0},
+	}}
+	if PlannerSiteGap() != 120*time.Hour {
+		t.Fatalf("gap = %s", PlannerSiteGap())
+	}
+	llm := &seqLLM{outs: []string{plannerOut}}
+	n, err := (&Planner{Store: st, LLM: llm, Now: func() time.Time { return plannerNow }}).Plan(context.Background(), 10)
+	if err != nil || n != 1 || len(st.briefs) != 1 {
+		t.Fatalf("Plan = %d, %v, briefs %d", n, err, len(st.briefs))
+	}
+	if st.briefs[0].SiteID != "s-low" {
+		t.Fatalf("brief went to %s, want s-low (runway 1; s-gap is inside the 120 h gap, s-stocked has 9 live)", st.briefs[0].SiteID)
+	}
+}

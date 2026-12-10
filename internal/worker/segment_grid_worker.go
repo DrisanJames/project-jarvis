@@ -523,6 +523,11 @@ type SegmentGridWorker struct {
 	// agent_lane_modes SegmentGridHoldApplyAddsLane (seeded shadow = no).
 	applyHeldAddsFn func(ctx context.Context) bool
 
+	// passFailed collects the segment ids whose build ended in an 'error'
+	// ledger row during the current daily pass (reset at pass start; filled
+	// by ledgerUpsert). A pass with failures degrades the heartbeat and pages.
+	passFailed map[string]string
+
 	lastDailyDay     string    // UTC day of the last COMPLETED daily pass
 	lastDailyAttempt time.Time // start of the last daily-pass attempt (cooldown)
 
@@ -786,6 +791,7 @@ func (w *SegmentGridWorker) runDailyPass(ctx context.Context) {
 	built, skipped, failed := 0, 0, 0
 	hbStatus, hbErr := "ok", ""
 	outcome := "ok"
+	w.passFailed = map[string]string{}
 	defer func() {
 		EmitHeartbeat(ctx, w.db, segmentGridWorkerName, int((24 * time.Hour).Seconds()), hbStatus, hbErr)
 		runStatus := "ok"
@@ -879,6 +885,15 @@ func (w *SegmentGridWorker) runDailyPass(ctx context.Context) {
 	if ctx.Err() != nil {
 		outcome = "cancelled"
 		return
+	}
+	if failed > 0 {
+		// 2026-12-09: 16 '<CODE> 60D Openers' failed every pass for 3-9 days
+		// while this heartbeat read "ok" (failed>0 only made the run
+		// 'partial'). A failed build now degrades the heartbeat and pages
+		// every pass it recurs (daily — never a 24 h mute).
+		hbStatus = "degraded"
+		hbErr = fmt.Sprintf("%d of %d grid segment builds failed", failed, len(need))
+		w.alertBuildFailures(need, ledger, failed)
 	}
 	outcome = "completed"
 	markDone()
@@ -1791,6 +1806,9 @@ func (w *SegmentGridWorker) ledgerUpsert(ctx context.Context, segmentID string, 
 	if len(errMsg) > 500 {
 		errMsg = errMsg[:500]
 	}
+	if status == "error" && w.passFailed != nil {
+		w.passFailed[segmentID] = errMsg
+	}
 	wctx, cancel := gridLedgerCtx(ctx)
 	defer cancel()
 	if _, err := w.db.ExecContext(wctx, `
@@ -1906,6 +1924,53 @@ func (w *SegmentGridWorker) alertHeldShrink(spec gridSpec, lastBuilt sql.NullTim
 	}
 	if err := notify.Deliver(w.notifier, msg); err != nil {
 		log.Printf("[SegmentGrid] held-shrink alert failed for %q: %v", spec.Name, err)
+	}
+}
+
+// alertBuildFailures pages once per daily pass that had failed builds: which
+// segments, since when they last built, and the first error. Never changes
+// membership.
+func (w *SegmentGridWorker) alertBuildFailures(need []gridSegmentRow, ledger map[string]gridLedgerRow, failed int) {
+	var names []string
+	firstErr, oldest := "", ""
+	for _, s := range need {
+		e, ok := w.passFailed[s.spec.ID]
+		if !ok {
+			continue
+		}
+		names = append(names, s.spec.Name)
+		if firstErr == "" {
+			firstErr = e
+		}
+		if lr, ok := ledger[s.spec.ID]; ok && lr.builtAt.Valid {
+			if d := lr.builtAt.Time.UTC().Format("2006-01-02"); oldest == "" || d < oldest {
+				oldest = d
+			}
+		}
+	}
+	if oldest == "" {
+		oldest = "never / unknown"
+	}
+	shown := names
+	if len(shown) > 20 {
+		shown = append(append([]string{}, shown[:20]...), fmt.Sprintf("… +%d more", len(names)-20))
+	}
+	if len(firstErr) > 200 {
+		firstErr = firstErr[:200]
+	}
+	msg := notify.Message{
+		Tier:     notify.TierAlert,
+		Scope:    notify.ScopeSegment,
+		Headline: fmt.Sprintf("grid build failed · %d segment(s) not refreshed this pass", failed),
+		Body: fmt.Sprintf("Segments: %s\nOldest last good build: %s\nError: %s\nNext: fix the build; senders keep mailing the last good membership until it succeeds",
+			strings.Join(shown, ", "), oldest, firstErr),
+	}
+	if w.notifier == nil {
+		log.Printf("[SegmentGrid] ALERT (no notifier): %s — %s", msg.Headline, msg.Body)
+		return
+	}
+	if err := notify.Deliver(w.notifier, msg); err != nil {
+		log.Printf("[SegmentGrid] build-failure alert failed: %v", err)
 	}
 }
 

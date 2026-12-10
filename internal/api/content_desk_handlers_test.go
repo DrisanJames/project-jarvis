@@ -184,7 +184,7 @@ func TestContentDeskOpsStatus_Shape(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &o); err != nil {
 		t.Fatal(err)
 	}
-	if o.ReviewQueue.Size != 2 || o.Spend.TodayUSD != 4.5 || o.Spend.BudgetUSD != 25 || o.KillSwitch.Enabled || o.Models.Judge != "claude-opus-5" {
+	if o.ReviewQueue.Size != 2 || o.Spend.TodayUSD != 4.5 || o.Spend.BudgetUSD != 25 || o.KillSwitch.Enabled || o.Models.Judge != "claude-opus-5-5" || o.Models.Light != "claude-haiku-5-5" {
 		t.Fatalf("ops-status values wrong: %+v", o)
 	}
 	if o.LastPipelineError == nil || o.LastPipelineError.Stage != "judgment" || len(o.Releases) != 2 || len(o.Pipeline) != 2 {
