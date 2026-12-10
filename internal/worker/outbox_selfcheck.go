@@ -1125,7 +1125,9 @@ func (c *OutboxSelfCheck) checkWaveUnlanded(ctx context.Context, snap *SendLiven
 // where the first batch should have cleared. It catches a wedge BELOW the queue
 // (PMTA bridge down, SES relay refusing, Kumo injector unreachable) that
 // checkWaveUnlanded cannot see because the rows landed correctly.
-// Pure campaign-counter read, no join — 7.6ms on prod.
+// A campaign whose every queue row was skipped (offer_suppressed etc.) has
+// nothing to send and is not a wedge: queued_count never drops on a skip, so
+// without the EXISTS those cells paged daily (ops-triage 8cd92d2484, 2026-12-10).
 func (c *OutboxSelfCheck) checkCampaignNoSend(ctx context.Context) {
 	var count int64
 	err := c.runWithTimeout(ctx, func(ctx context.Context, tx *sql.Tx) error {
@@ -1137,6 +1139,8 @@ func (c *OutboxSelfCheck) checkCampaignNoSend(ctx context.Context) {
 		  AND COALESCE(c.sent_count, 0) = 0
 		  AND c.started_at IS NOT NULL
 		  AND c.started_at < NOW() - INTERVAL '%d minutes'
+		  AND EXISTS (SELECT 1 FROM mailing_campaign_queue q
+		              WHERE q.campaign_id = c.id AND q.status <> 'skipped')
 	`, campaignNoSendGraceMin)).Scan(&count)
 	})
 	if err != nil {
@@ -1154,6 +1158,8 @@ func (c *OutboxSelfCheck) checkCampaignNoSend(ctx context.Context) {
 		  AND COALESCE(c.sent_count, 0) = 0
 		  AND c.started_at IS NOT NULL
 		  AND c.started_at < NOW() - INTERVAL '%d minutes'
+		  AND EXISTS (SELECT 1 FROM mailing_campaign_queue q
+		              WHERE q.campaign_id = c.id AND q.status <> 'skipped')
 		ORDER BY c.started_at ASC
 		LIMIT $1`, campaignNoSendGraceMin), selfCheckSampleLimit)
 	msg := fmt.Sprintf(
