@@ -1251,6 +1251,15 @@ func (s *Store) AddSpend(ctx context.Context, org string, usd float64) error {
 
 // ── Pipeline runs ───────────────────────────────────────────────────────
 
+// StageRunsSince counts an article's runs of one stage started at or after
+// since (UNIQUE (article_id, stage, input_hash) serves it).
+func (s *Store) StageRunsSince(ctx context.Context, articleID, stage string, since time.Time) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM content_pipeline_runs
+		WHERE article_id = $1 AND stage = $2 AND started_at >= $3`, articleID, stage, since).Scan(&n)
+	return n, err
+}
+
 // RunClaim is the result of claiming a stage run: either a fresh run id, or
 // the stored output of an earlier successful run (Prior).
 type RunClaim struct {

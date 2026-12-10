@@ -92,6 +92,15 @@ func SecondReviewRequired() bool {
 	return strings.TrimSpace(os.Getenv(EnvSecondReview)) != "advisory"
 }
 
+// EnvAdvisoryPass: "1" runs the advisory second pass (one Opus judge call per
+// consequential approval whose notes never block). Unset = skipped (operator
+// 2026-12-09, "We should not be spending this much for content per day": 70 such
+// calls on 12-09 bought notes nothing reads). Only meaningful with
+// CONTENT_DESK_SECOND_REVIEW=advisory; the required second review is unchanged.
+const EnvAdvisoryPass = "CONTENT_DESK_ADVISORY_PASS"
+
+func AdvisoryPassEnabled() bool { return strings.TrimSpace(os.Getenv(EnvAdvisoryPass)) == "1" }
+
 // adjItem is one item the managing editor may accept.
 type adjItem struct {
 	ID       string `json:"id"`
@@ -543,7 +552,7 @@ func (p *Pipeline) agentReview(ctx context.Context, in PipelineInput, org, artic
 	}
 	// Advisory second review: the strict pass reads the article once and its
 	// objections are recorded on the approval (they do not block).
-	if !SecondReviewRequired() && (in.Brief.Consequential || ConsequentialCategories[in.Brief.Category]) {
+	if !SecondReviewRequired() && AdvisoryPassEnabled() && (in.Brief.Consequential || ConsequentialCategories[in.Brief.Category]) {
 		if items, _, err := p.judgeCall(ctx, in, secondReviewSystem, a.pkg, a.refs, claims, nil); err != nil {
 			log.Printf("[ContentDesk] agent-review article=%s: advisory second pass failed (%v) — approving on the fact check", articleID, err)
 		} else {

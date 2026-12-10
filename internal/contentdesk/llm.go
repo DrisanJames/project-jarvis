@@ -25,8 +25,12 @@ const (
 	EnvSimhashMaxHamming = "CONTENT_DESK_SIMHASH_MAX_HAMMING"
 
 	DefaultModelWrite = "claude-sonnet-5"
-	DefaultModelJudge = "claude-opus-5"
-	DefaultModelLight = "claude-haiku-4-5"
+	// 2026-12-09 (operator: "We should not be spending this much for content per
+	// day"): judge Opus 5 -> Opus 5.5 ($5/$25 -> $4/$20, effort default medium),
+	// light Haiku 4.5 -> Haiku 5.5 ($1/$5 -> $0.10/$0.50). Write stays Sonnet 5:
+	// draft/revise send thinking disabled, which Sonnet 5.5 rejects (400).
+	DefaultModelJudge = "claude-opus-5-5"
+	DefaultModelLight = "claude-haiku-5-5"
 	DefaultDailyUSD   = 25.0
 )
 
@@ -111,10 +115,17 @@ type ModelPrice struct {
 }
 
 // ModelPrices — list prices for the three configured defaults.
+// Exact ids win over the prefix match in PriceFor, so claude-opus-5-5 is
+// priced as itself, not as claude-opus-5. Haiku 5.5 is listed at its >100K-token
+// prompt rate ($0.50/$2.50; $0.10/$0.50 below 100K) so the ledger can only
+// over-count.
 var ModelPrices = map[string]ModelPrice{
-	"claude-sonnet-5":  {InPerMTok: 2, OutPerMTok: 10},
-	"claude-opus-5":    {InPerMTok: 5, OutPerMTok: 25},
-	"claude-haiku-4-5": {InPerMTok: 1, OutPerMTok: 5},
+	"claude-sonnet-5":   {InPerMTok: 2, OutPerMTok: 10},
+	"claude-sonnet-5-5": {InPerMTok: 2, OutPerMTok: 10},
+	"claude-opus-5":     {InPerMTok: 5, OutPerMTok: 25},
+	"claude-opus-5-5":   {InPerMTok: 4, OutPerMTok: 20},
+	"claude-haiku-4-5":  {InPerMTok: 1, OutPerMTok: 5},
+	"claude-haiku-5-5":  {InPerMTok: 0.5, OutPerMTok: 2.5},
 }
 
 // WebSearchUSDPerThousand is the web search list price.
@@ -182,6 +193,7 @@ var (
 	ErrNoStructuredOutput = errors.New("model returned no structured output")
 	ErrNoAllowlist        = errors.New("no research allow-list for category")
 	ErrPauseLimit         = errors.New("server-tool loop paused too many times")
+	ErrArticleRunCap      = errors.New("article hit its daily judgment cap")
 )
 
 // BudgetLedger is the daily spend ledger (content_usage_daily). Store

@@ -255,7 +255,8 @@ func (w *ContentDeskWorker) runLocked(ctx context.Context, a contentdesk.Pending
 		return "done"
 	case errors.Is(err, contentdesk.ErrInFlight):
 		return "in-flight"
-	case errors.Is(err, contentdesk.ErrRunExhausted), errors.Is(err, contentdesk.ErrRefused), errors.Is(err, contentdesk.ErrNoAllowlist):
+	case errors.Is(err, contentdesk.ErrRunExhausted), errors.Is(err, contentdesk.ErrRefused), errors.Is(err, contentdesk.ErrNoAllowlist),
+		errors.Is(err, contentdesk.ErrArticleRunCap):
 		log.Printf("[ContentDesk] article=%s stopped (dequeued; re-run from the portal): %v", a.ArticleID, err)
 		bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()

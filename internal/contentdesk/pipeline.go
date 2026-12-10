@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/url"
+	"os"
 	"regexp"
 	"sort"
 	"strconv"
@@ -29,6 +30,26 @@ type Pipeline struct {
 
 // NewPipeline wires defaults: 3 attempts per stage input, a running row is
 // retakeable after 45 min (longer than the worker's 30 min lock TTL).
+// EnvArticleJudgmentsPerDay caps how many judgment runs one article may start
+// in 24 h before it leaves the queue for a person (default 4; 0 = no cap).
+// Operator 2026-12-09 ("We should not be spending this much for content per
+// day"): on 12-08..12-09 single articles were judged 10-17 times by the
+// revise / editor-finalize loop while the daily budget ran out at 02:00 MT.
+const EnvArticleJudgmentsPerDay = "CONTENT_DESK_ARTICLE_JUDGMENTS_PER_DAY"
+
+const defaultArticleJudgmentsPerDay = 4
+
+func ArticleJudgmentsPerDay() int {
+	raw := strings.TrimSpace(os.Getenv(EnvArticleJudgmentsPerDay))
+	if raw == "" {
+		return defaultArticleJudgmentsPerDay
+	}
+	if v, err := strconv.Atoi(raw); err == nil && v >= 0 {
+		return v
+	}
+	return defaultArticleJudgmentsPerDay
+}
+
 func NewPipeline(store *Store, llm LLM) *Pipeline {
 	return &Pipeline{Store: store, LLM: llm, MaxAttempts: 3, StaleAfter: 45 * time.Minute,
 		SimhashMaxHamming: SimhashMaxHammingFromEnv()}
@@ -174,6 +195,15 @@ func (p *Pipeline) Run(ctx context.Context, org, articleID string) error {
 	in, err := p.Store.LoadPipelineInput(ctx, org, articleID)
 	if err != nil {
 		return err
+	}
+	if limit := ArticleJudgmentsPerDay(); limit > 0 {
+		n, err := p.Store.StageRunsSince(ctx, articleID, StageJudgment, time.Now().Add(-24*time.Hour))
+		if err != nil {
+			return fmt.Errorf("judgment cap: %w", err)
+		}
+		if n >= limit {
+			return fmt.Errorf("%w: %d judgment runs in 24h (limit %d, %s)", ErrArticleRunCap, n, limit, EnvArticleJudgmentsPerDay)
+		}
 	}
 	var total Usage
 	briefHash := mustHash(briefKey(in.Brief))
