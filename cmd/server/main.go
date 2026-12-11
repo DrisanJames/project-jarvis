@@ -13252,6 +13252,86 @@ END $$`},
 			SELECT '00000000-0000-0000-0000-000000000001'::uuid, code, 'gmail', 'operator 2026-08-30 gmail ban', 'REQ-083'
 			FROM unnest(ARRAY['wf','rb','rr','tt','cp','lp','yi','ci']) AS code
 			ON CONFLICT (organization_id, brand_code, isp) DO NOTHING`},
+
+		// ── Email display ads (REQ 2026-12-11, internal/tracking/ads.go) ──────
+		// Catalog + placements + append-only allocations + per-(campaign,slot)
+		// pins. Read by ignite-tracking every 60s; the tracking service's only
+		// write is the pin. Seeds are ON CONFLICT DO NOTHING so the catalog CLI
+		// (agents/ads/catalog.py) owns every row after first boot. The Ignite
+		// creatives seed pending_approval with dest_url NULL: never served
+		// until approved AND linked. All O(1) inside the 5s budget.
+		{"create_mailing_ad_creatives", `CREATE TABLE IF NOT EXISTS mailing_ad_creatives (
+			id                TEXT PRIMARY KEY,
+			offer_key         TEXT NOT NULL DEFAULT '',
+			name              TEXT NOT NULL DEFAULT '',
+			status            TEXT NOT NULL DEFAULT 'placeholder'
+			                  CHECK (status IN ('placeholder','pending_approval','approved','paused')),
+			image_url         TEXT,
+			width             INT NOT NULL DEFAULT 600,
+			height            INT NOT NULL DEFAULT 340,
+			alt               TEXT NOT NULL DEFAULT '',
+			dest_url          TEXT,
+			everflow_offer_id TEXT NOT NULL DEFAULT '',
+			payout            NUMERIC(10,2) NOT NULL DEFAULT 0,
+			epc_prior         NUMERIC(10,4) NOT NULL DEFAULT 0,
+			days_mt           INT[],
+			isp_scope         TEXT[] NOT NULL DEFAULT '{gmail}',
+			notes             TEXT NOT NULL DEFAULT '',
+			created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`},
+		{"create_mailing_ad_placements", `CREATE TABLE IF NOT EXISTS mailing_ad_placements (
+			slot_id            TEXT PRIMARY KEY,
+			brand_code         TEXT NOT NULL,
+			brand_domain       TEXT NOT NULL DEFAULT '',
+			isp                TEXT NOT NULL DEFAULT 'gmail',
+			width              INT NOT NULL,
+			height             INT NOT NULL,
+			fallback_url       TEXT NOT NULL,
+			fallback_image_url TEXT,
+			creative_ids       TEXT[] NOT NULL DEFAULT '{}',
+			active             BOOLEAN NOT NULL DEFAULT TRUE,
+			created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`},
+		{"create_mailing_ad_allocations", `CREATE TABLE IF NOT EXISTS mailing_ad_allocations (
+			slot_id    TEXT NOT NULL,
+			version    INT NOT NULL,
+			weights    JSONB NOT NULL,
+			reason     TEXT NOT NULL DEFAULT '',
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			PRIMARY KEY (slot_id, version)
+		)`},
+		{"create_mailing_ad_pins", `CREATE TABLE IF NOT EXISTS mailing_ad_pins (
+			campaign_id        TEXT NOT NULL,
+			slot_id            TEXT NOT NULL,
+			allocation_version INT NOT NULL,
+			pinned_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			PRIMARY KEY (campaign_id, slot_id)
+		)`},
+		{"seed_ad_creatives_2026_12_11", `INSERT INTO mailing_ad_creatives
+			(id, offer_key, name, status, image_url, width, height, alt, dest_url, everflow_offer_id, payout, epc_prior, days_mt, notes)
+			VALUES
+			('ht-house-schliemann', 'ht-house', 'History Thinking — Schliemann and Troy', 'placeholder', 'https://img.historythinking.com/ads/ht-nl-gm-1/ht-house-schliemann-600x340.png', 600, 340, 'Heinrich Schliemann and the Hunt for Homer''s Troy', 'https://www.historythinking.com/blog/heinrich-schliemann-and-the-hunt-for-homers-troy', '', 0, 0, NULL, ''),
+			('ht-house-bessemer', 'ht-house', 'History Thinking — The Bessemer Process', 'placeholder', 'https://img.historythinking.com/ads/ht-nl-gm-1/ht-house-bessemer-600x340.png', 600, 340, 'The Bessemer Process and the Age of Cheap Steel', 'https://www.historythinking.com/blog/the-bessemer-process-and-the-age-of-cheap-steel', '', 0, 0, NULL, ''),
+			('ht-house-ibnbattuta', 'ht-house', 'History Thinking — Ibn Battuta', 'placeholder', 'https://img.historythinking.com/ads/ht-nl-gm-1/ht-house-ibnbattuta-600x340.png', 600, 340, 'Ibn Battuta: The Medieval World''s Greatest Traveler', 'https://www.historythinking.com/blog/ibn-battuta-the-medieval-worlds-greatest-traveler', '', 0, 0, NULL, ''),
+			('ign-leaffilter-a', 'leaffilter', 'LeafFilter Display CPL — A', 'pending_approval', 'https://img.historythinking.com/ads/ht-nl-gm-1/ign-leaffilter-a-600x340.png', 600, 340, 'What Would a New Gutter System Cost for Your Home?', NULL, '933', 50, 2.3, NULL, 'LeafFilter: approved zips only; audience 65+ homeowners'),
+			('ign-leaffilter-b', 'leaffilter', 'LeafFilter Display CPL — B', 'pending_approval', 'https://img.historythinking.com/ads/ht-nl-gm-1/ign-leaffilter-b-600x340.png', 600, 340, 'Not Sure? Compare Multiple Prices and Options!', NULL, '933', 50, 2.3, NULL, 'LeafFilter: approved zips only; audience 65+ homeowners'),
+			('ign-watersol-a', 'water-solutions', 'Water Solutions CPL - Display — A', 'pending_approval', 'https://img.historythinking.com/ads/ht-nl-gm-1/ign-watersol-a-600x340.png', 600, 340, 'Is Hard Water a Problem in Your Home?', NULL, '1097', 56, 7.18, NULL, ''),
+			('ign-watersol-b', 'water-solutions', 'Water Solutions CPL - Display — B', 'pending_approval', 'https://img.historythinking.com/ads/ht-nl-gm-1/ign-watersol-b-600x340.png', 600, 340, 'Limited Time: Up to 50% off Installation', NULL, '1097', 56, 7.18, NULL, ''),
+			('ign-adap-a', 'american-dream', 'American Dream Auto Protect Display CPL - M-F ONLY — A', 'pending_approval', 'https://img.historythinking.com/ads/ht-nl-gm-1/ign-adap-a-600x340.png', 600, 340, 'Has Your Car Warranty Expired?', NULL, '1108', 17.5, 2.47, '{1,2,3,4,5}'::int[], 'American Dream: no CA or WA leads; call center M-F 9-6 ET'),
+			('ign-adap-b', 'american-dream', 'American Dream Auto Protect Display CPL - M-F ONLY — B', 'pending_approval', 'https://img.historythinking.com/ads/ht-nl-gm-1/ign-adap-b-600x340.png', 600, 340, 'Is Your Auto Warranty Expired or About to Expire?', NULL, '1108', 17.5, 2.47, '{1,2,3,4,5}'::int[], 'American Dream: no CA or WA leads; call center M-F 9-6 ET')
+			ON CONFLICT (id) DO NOTHING`},
+		{"seed_ad_placement_ht_nl_gm_1", `INSERT INTO mailing_ad_placements
+			(slot_id, brand_code, brand_domain, isp, width, height, fallback_url, fallback_image_url, creative_ids)
+			VALUES ('ht-nl-gm-1', 'HT', 'historythinking.com', 'gmail', 600, 340,
+			        'https://www.historythinking.com/blog/heinrich-schliemann-and-the-hunt-for-homers-troy',
+			        'https://img.historythinking.com/ads/ht-nl-gm-1/ht-house-schliemann-600x340.png',
+			        ARRAY['ht-house-schliemann', 'ht-house-bessemer', 'ht-house-ibnbattuta', 'ign-leaffilter-a', 'ign-leaffilter-b', 'ign-watersol-a', 'ign-watersol-b', 'ign-adap-a', 'ign-adap-b'])
+			ON CONFLICT (slot_id) DO NOTHING`},
+		{"seed_ad_allocation_ht_nl_gm_1_v1", `INSERT INTO mailing_ad_allocations (slot_id, version, weights, reason)
+			VALUES ('ht-nl-gm-1', 1, '{"ht-house-schliemann": 1, "ht-house-bessemer": 1, "ht-house-ibnbattuta": 1, "ign-leaffilter-a": 1, "ign-leaffilter-b": 1, "ign-watersol-a": 1, "ign-watersol-b": 1, "ign-adap-a": 1, "ign-adap-b": 1}'::jsonb, 'seed: equal weights (only eligible creatives are ever picked)')
+			ON CONFLICT (slot_id, version) DO NOTHING`},
 	}
 
 	// Lane agent modes (operator 2026-11-25: "It should be a database flag we can

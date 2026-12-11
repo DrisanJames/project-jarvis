@@ -34,7 +34,8 @@ func openTrackingDB() *sql.DB {
 		log.Printf("WARNING: DATABASE_URL set but sql.Open failed (%v) — smart-link dictionary runs empty", err)
 		return nil
 	}
-	// Small read-only pool: this handle only serves the ~60s dictionary reload.
+	// Small pool: the ~60s dictionary/classifier/ad-catalog reloads plus the
+	// ad slot's one pin write per (campaign, slot) — ads.go.
 	db.SetMaxOpenConns(4)
 	db.SetMaxIdleConns(2)
 	db.SetConnMaxLifetime(30 * time.Minute)
@@ -111,6 +112,14 @@ func main() {
 	}
 
 	handler := tracking.NewHandlerWithClassifier(pub, dict, ipc)
+
+	// Display-ad catalog (internal/tracking/ads.go): mailing_ad_* through the
+	// same optional handle, refreshed every 60s. db nil => every /track/ad/
+	// request serves the compiled-in placement fallback. The only write is the
+	// per-(campaign, slot) pin.
+	ads := tracking.NewAdCatalog(db, 60*time.Second)
+	defer ads.Close()
+	handler.SetAdCatalog(ads)
 
 	// /track/* signature check: TRACKING_SIG_MODE (off|shadow|enforce, default
 	// shadow) read per request; key(s) from TRACKING_SECRET. One TRACKSIG

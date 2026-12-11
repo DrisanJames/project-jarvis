@@ -71,7 +71,18 @@ type TrackingEvent struct {
 	// the request IP at the time of an offer opt-out ("scanner", "hosting",
 	// ...; "" = unclassified). A 'scanner' opt-out is honoured in OUR
 	// suppression but held from the Optizmo push. Offer opt-outs only.
-	IPClass   string    `json:"ip_class,omitempty"`
+	IPClass string `json:"ip_class,omitempty"`
+	// Display-ad slot fields (ads.go, REQ 2026-12-11). ad_impression /
+	// ad_click events only; omitempty keeps every other event byte-identical.
+	AdSlot         string `json:"ad_slot,omitempty"`
+	AdCreative     string `json:"ad_creative,omitempty"`
+	AdAllocVersion int    `json:"ad_alloc_version,omitempty"`
+	// AdPrefetch: impression fetched by GoogleImageProxy on this process's
+	// first sight of (campaign, slot, subscriber). Impressions only.
+	AdPrefetch *bool  `json:"ad_prefetch,omitempty"`
+	AdBrand    string `json:"ad_brand,omitempty"`
+	// AdOutcome: served | fallback_none_eligible | fallback_off_day.
+	AdOutcome string    `json:"ad_outcome,omitempty"`
 	Timestamp time.Time `json:"timestamp"`
 }
 

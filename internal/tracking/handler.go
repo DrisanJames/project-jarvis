@@ -41,6 +41,9 @@ type Handler struct {
 	// sigKeys are the /track/* token signing keys (TRACKING_SECRET, comma list
 	// for rotation) — see sigverify.go. Empty = every check is missing_key.
 	sigKeys [][]byte
+	// ads is the display-ad catalog (ads.go). MAY BE NIL: the /track/ad/
+	// routes then serve the compiled-in placement fallbacks.
+	ads *AdCatalog
 }
 
 // NewHandler wires the tracking handler. dict may be nil (or a nil-db
@@ -92,6 +95,10 @@ func (h *Handler) Routes() chi.Router {
 	// prefix from /track/* and /health — no route collision.
 	r.Get("/o/{brand}/{subscriber}/{hash}/{campaign}", h.HandleOfferRedirect)
 	r.Get("/o/{subscriber}/{hash}/{campaign}", h.HandleOfferRedirect)
+	// Display-ad slot (ads.go, REQ 2026-12-11). Under /track/ because apex-alb
+	// forwards only /o/* and /track/* to this service.
+	r.Get("/track/ad/i/{slot}/{campaign}/{subscriber}", h.HandleAdImage)
+	r.Get("/track/ad/c/{slot}/{campaign}/{subscriber}", h.HandleAdClick)
 	r.Get("/health", h.HandleHealth)
 	r.Get("/version", h.HandleVersion)
 	return r
