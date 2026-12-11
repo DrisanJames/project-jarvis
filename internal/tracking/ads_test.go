@@ -131,18 +131,23 @@ func TestAdClickMatchesImpressionPick(t *testing.T) {
 func adHost(s string) string { u, _ := url.Parse(s); return u.Host }
 
 func TestAdClickAttributionParams(t *testing.T) {
-	got := withAdAttribution("https://adv.example/X/Y/?source_id=email", subUUID, "historythinking.com", "ign-adap-a", campUUID)
+	// postback contract: sub1 = subscriber, sub2 = ad creative id, sub3 = campaign;
+	// sub4 (data source) and sub5 (reserved) pass through untouched.
+	got := withAdAttribution("https://adv.example/X/Y/?source_id=email&sub4=ds-7&sub5=keep", subUUID, "ign-adap-a", campUUID)
 	u, _ := url.Parse(got)
 	q := u.Query()
-	for k, v := range map[string]string{"source_id": "email", "sub1": subUUID, "sub2": "historythinking.com", "sub3": "ign-adap-a", "sub4": campUUID} {
+	for k, v := range map[string]string{"source_id": "email", "sub1": subUUID, "sub2": "ign-adap-a", "sub3": campUUID, "sub4": "ds-7", "sub5": "keep"} {
 		if q.Get(k) != v {
 			t.Fatalf("%s = %q want %q (url %s)", k, q.Get(k), v, got)
 		}
 	}
+	if got := withAdAttribution("https://adv.example/X", subUUID, "c1", campUUID); adRawQuery(got) != "sub1="+subUUID+"&sub2=c1&sub3="+campUUID {
+		t.Fatalf("must not add sub4/sub5: %s", got)
+	}
 	// malformed ids (an unrendered merge tag) are dropped, never passed through
-	got = withAdAttribution("https://adv.example/X", "{{subscriber.id}}", "historythinking.com", "c1", "not-a-uuid")
+	got = withAdAttribution("https://adv.example/X", "{{subscriber.id}}", "c1", "not-a-uuid")
 	q, _ = url.ParseQuery(adRawQuery(got))
-	if q.Has("sub1") || q.Has("sub4") || q.Get("sub3") != "c1" {
+	if q.Has("sub1") || q.Has("sub3") || q.Get("sub2") != "c1" {
 		t.Fatalf("malformed ids leaked: %s", got)
 	}
 }
