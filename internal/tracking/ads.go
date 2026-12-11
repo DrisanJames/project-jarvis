@@ -545,10 +545,12 @@ func (c *AdCatalog) decide(ctx context.Context, slot, campaign, subscriber strin
 	return d
 }
 
-// withAdAttribution appends the Everflow sub-tags: sub1 = subscriber,
-// sub2 = brand domain, sub3 = creative id, sub4 = campaign id. A malformed
-// subscriber/campaign id is omitted rather than passed through.
-func withAdAttribution(dest, subscriber, brandDomain, creativeID, campaign string) string {
+// withAdAttribution appends the Everflow sub-tags in the postback contract
+// (internal/api/everflow_postback_handler.go): sub1 = subscriber UUID,
+// sub2 = ad creative id, sub3 = campaign UUID. sub4 (data source) and sub5
+// (reserved) are left exactly as the advertiser link carries them. A
+// malformed subscriber/campaign id is omitted rather than passed through.
+func withAdAttribution(dest, subscriber, creativeID, campaign string) string {
 	u, err := url.Parse(dest)
 	if err != nil || u.Host == "" {
 		return dest
@@ -557,12 +559,11 @@ func withAdAttribution(dest, subscriber, brandDomain, creativeID, campaign strin
 	if _, err := uuid.Parse(subscriber); err == nil {
 		q.Set("sub1", subscriber)
 	}
-	if brandDomain != "" {
-		q.Set("sub2", brandDomain)
+	if creativeID != "" {
+		q.Set("sub2", creativeID)
 	}
-	q.Set("sub3", creativeID)
 	if _, err := uuid.Parse(campaign); err == nil {
-		q.Set("sub4", campaign)
+		q.Set("sub3", campaign)
 	}
 	u.RawQuery = q.Encode()
 	return u.String()
@@ -684,7 +685,7 @@ func (h *Handler) HandleAdClick(w http.ResponseWriter, r *http.Request) {
 	if d.picked {
 		creativeID = d.creative.ID
 		if adRunsOn(d.creative, isoWeekdayMT(cat.now())) {
-			dest, outcome = withAdAttribution(d.creative.DestURL, subscriber, d.placement.BrandDomain, d.creative.ID, campaign), "served"
+			dest, outcome = withAdAttribution(d.creative.DestURL, subscriber, d.creative.ID, campaign), "served"
 		} else {
 			outcome = "fallback_off_day"
 		}
