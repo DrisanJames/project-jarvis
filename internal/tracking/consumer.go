@@ -298,6 +298,8 @@ func (c *Consumer) processEvent(ctx context.Context, evt TrackingEvent) error {
 		return c.processUnsubscribe(ctx, evt)
 	case EventOfferOptout:
 		return c.processOfferOptout(ctx, evt)
+	case EventAdImpression, EventAdClick:
+		return c.processAd(ctx, evt)
 	default:
 		log.Printf("unknown event type: %s", evt.EventType)
 		return nil
