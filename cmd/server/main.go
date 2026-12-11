@@ -13258,8 +13258,9 @@ END $$`},
 			ON CONFLICT (organization_id, brand_code, isp) DO NOTHING`},
 
 		// ── Email display ads (REQ 2026-12-11, internal/tracking/ads.go) ──────
-		// Catalog + placements + append-only allocations + per-(campaign,slot)
-		// pins. Read by ignite-tracking every 60s; the tracking service's only
+		// Catalog + three placements (ht-nl-gm-1/2/3 in the HT Gmail newsletter;
+		// one email never shows the same offer twice) + append-only allocations
+		// + per-(campaign,slot) pins. Read by ignite-tracking every 60s; the tracking service's only
 		// write is the pin. Seeds are ON CONFLICT DO NOTHING so the catalog CLI
 		// (agents/ads/catalog.py) owns every row after first boot. The Ignite
 		// creatives seed pending_approval: never served until the operator
@@ -13347,10 +13348,20 @@ END $$`},
 			VALUES ('ht-nl-gm-1', 'HT', 'historythinking.com', 'gmail', 600, 340,
 			        'https://www.historythinking.com/blog/heinrich-schliemann-and-the-hunt-for-homers-troy',
 			        'https://img.historythinking.com/ads/ht-nl-gm-1/ht-house-schliemann-600x340.png',
+			        ARRAY['ht-house-schliemann', 'ht-house-bessemer', 'ht-house-ibnbattuta', 'ign-oir-a', 'ign-oir-b', 'ign-saatva-a', 'ign-saatva-b', 'ign-retpost-a', 'ign-retpost-b', 'ign-fidelity-a', 'ign-fidelity-b', 'ign-pg-a', 'ign-pg-b', 'ign-carshield-a', 'ign-carshield-b', 'ign-optima-a', 'ign-optima-b', 'ign-leaffilter-a', 'ign-leaffilter-b', 'ign-watersol-a', 'ign-watersol-b', 'ign-adap-a', 'ign-adap-b']),
+			       ('ht-nl-gm-2', 'HT', 'historythinking.com', 'gmail', 600, 340,
+			        'https://www.historythinking.com/blog/the-bessemer-process-and-the-age-of-cheap-steel',
+			        'https://img.historythinking.com/ads/ht-nl-gm-1/ht-house-bessemer-600x340.png',
+			        ARRAY['ht-house-schliemann', 'ht-house-bessemer', 'ht-house-ibnbattuta', 'ign-oir-a', 'ign-oir-b', 'ign-saatva-a', 'ign-saatva-b', 'ign-retpost-a', 'ign-retpost-b', 'ign-fidelity-a', 'ign-fidelity-b', 'ign-pg-a', 'ign-pg-b', 'ign-carshield-a', 'ign-carshield-b', 'ign-optima-a', 'ign-optima-b', 'ign-leaffilter-a', 'ign-leaffilter-b', 'ign-watersol-a', 'ign-watersol-b', 'ign-adap-a', 'ign-adap-b']),
+			       ('ht-nl-gm-3', 'HT', 'historythinking.com', 'gmail', 600, 340,
+			        'https://www.historythinking.com/blog/ibn-battuta-the-medieval-worlds-greatest-traveler',
+			        'https://img.historythinking.com/ads/ht-nl-gm-1/ht-house-ibnbattuta-600x340.png',
 			        ARRAY['ht-house-schliemann', 'ht-house-bessemer', 'ht-house-ibnbattuta', 'ign-oir-a', 'ign-oir-b', 'ign-saatva-a', 'ign-saatva-b', 'ign-retpost-a', 'ign-retpost-b', 'ign-fidelity-a', 'ign-fidelity-b', 'ign-pg-a', 'ign-pg-b', 'ign-carshield-a', 'ign-carshield-b', 'ign-optima-a', 'ign-optima-b', 'ign-leaffilter-a', 'ign-leaffilter-b', 'ign-watersol-a', 'ign-watersol-b', 'ign-adap-a', 'ign-adap-b'])
 			ON CONFLICT (slot_id) DO NOTHING`},
 		{"seed_ad_allocation_ht_nl_gm_1_v1", `INSERT INTO mailing_ad_allocations (slot_id, version, weights, reason)
-			VALUES ('ht-nl-gm-1', 1, '{"ht-house-schliemann": 1, "ht-house-bessemer": 1, "ht-house-ibnbattuta": 1, "ign-oir-a": 1, "ign-oir-b": 1, "ign-saatva-a": 1, "ign-saatva-b": 1, "ign-retpost-a": 1, "ign-retpost-b": 1, "ign-fidelity-a": 1, "ign-fidelity-b": 1, "ign-pg-a": 1, "ign-pg-b": 1, "ign-carshield-a": 1, "ign-carshield-b": 1, "ign-optima-a": 1, "ign-optima-b": 1, "ign-leaffilter-a": 1, "ign-leaffilter-b": 1, "ign-watersol-a": 1, "ign-watersol-b": 1, "ign-adap-a": 1, "ign-adap-b": 1}'::jsonb, 'seed: equal weights (only eligible creatives are ever picked)')
+			VALUES ('ht-nl-gm-1', 1, '{"ht-house-schliemann": 1, "ht-house-bessemer": 1, "ht-house-ibnbattuta": 1, "ign-oir-a": 1, "ign-oir-b": 1, "ign-saatva-a": 1, "ign-saatva-b": 1, "ign-retpost-a": 1, "ign-retpost-b": 1, "ign-fidelity-a": 1, "ign-fidelity-b": 1, "ign-pg-a": 1, "ign-pg-b": 1, "ign-carshield-a": 1, "ign-carshield-b": 1, "ign-optima-a": 1, "ign-optima-b": 1, "ign-leaffilter-a": 1, "ign-leaffilter-b": 1, "ign-watersol-a": 1, "ign-watersol-b": 1, "ign-adap-a": 1, "ign-adap-b": 1}'::jsonb, 'seed: equal weights (only eligible creatives are ever picked)'),
+			       ('ht-nl-gm-2', 1, '{"ht-house-schliemann": 1, "ht-house-bessemer": 1, "ht-house-ibnbattuta": 1, "ign-oir-a": 1, "ign-oir-b": 1, "ign-saatva-a": 1, "ign-saatva-b": 1, "ign-retpost-a": 1, "ign-retpost-b": 1, "ign-fidelity-a": 1, "ign-fidelity-b": 1, "ign-pg-a": 1, "ign-pg-b": 1, "ign-carshield-a": 1, "ign-carshield-b": 1, "ign-optima-a": 1, "ign-optima-b": 1, "ign-leaffilter-a": 1, "ign-leaffilter-b": 1, "ign-watersol-a": 1, "ign-watersol-b": 1, "ign-adap-a": 1, "ign-adap-b": 1}'::jsonb, 'seed: equal weights (only eligible creatives are ever picked)'),
+			       ('ht-nl-gm-3', 1, '{"ht-house-schliemann": 1, "ht-house-bessemer": 1, "ht-house-ibnbattuta": 1, "ign-oir-a": 1, "ign-oir-b": 1, "ign-saatva-a": 1, "ign-saatva-b": 1, "ign-retpost-a": 1, "ign-retpost-b": 1, "ign-fidelity-a": 1, "ign-fidelity-b": 1, "ign-pg-a": 1, "ign-pg-b": 1, "ign-carshield-a": 1, "ign-carshield-b": 1, "ign-optima-a": 1, "ign-optima-b": 1, "ign-leaffilter-a": 1, "ign-leaffilter-b": 1, "ign-watersol-a": 1, "ign-watersol-b": 1, "ign-adap-a": 1, "ign-adap-b": 1}'::jsonb, 'seed: equal weights (only eligible creatives are ever picked)')
 			ON CONFLICT (slot_id, version) DO NOTHING`},
 	}
 

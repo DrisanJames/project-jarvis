@@ -112,6 +112,28 @@ var defaultAdPlacements = map[string]AdPlacement{
 		FallbackImageURL: "https://img.historythinking.com/ads/ht-nl-gm-1/ht-house-schliemann-600x340.png",
 		Active:           true,
 	},
+	"ht-nl-gm-2": {
+		SlotID:           "ht-nl-gm-2",
+		BrandCode:        "HT",
+		BrandDomain:      "historythinking.com",
+		ISP:              "gmail",
+		Width:            600,
+		Height:           340,
+		FallbackURL:      "https://www.historythinking.com/blog/the-bessemer-process-and-the-age-of-cheap-steel",
+		FallbackImageURL: "https://img.historythinking.com/ads/ht-nl-gm-1/ht-house-bessemer-600x340.png",
+		Active:           true,
+	},
+	"ht-nl-gm-3": {
+		SlotID:           "ht-nl-gm-3",
+		BrandCode:        "HT",
+		BrandDomain:      "historythinking.com",
+		ISP:              "gmail",
+		Width:            600,
+		Height:           340,
+		FallbackURL:      "https://www.historythinking.com/blog/ibn-battuta-the-medieval-worlds-greatest-traveler",
+		FallbackImageURL: "https://img.historythinking.com/ads/ht-nl-gm-1/ht-house-ibnbattuta-600x340.png",
+		Active:           true,
+	},
 }
 
 type adPinKey struct{ campaign, slot string }
@@ -476,7 +498,7 @@ func adHashUnit(slot, campaign, subscriber string) float64 {
 // in id order; weights from the allocation version (missing = 0); if every
 // eligible weight is 0 the eligible set is weighted equally. ok=false when
 // nothing is eligible.
-func (c *AdCatalog) pick(slot, campaign, subscriber string, version, isoDay int) (AdCreative, bool) {
+func (c *AdCatalog) pick(slot, campaign, subscriber string, version, isoDay int, exclude map[string]bool) (AdCreative, bool) {
 	c.mu.RLock()
 	p, ok := c.placements[slot]
 	if !ok {
@@ -487,7 +509,7 @@ func (c *AdCatalog) pick(slot, campaign, subscriber string, version, isoDay int)
 	var elig []AdCreative
 	for _, id := range p.CreativeIDs {
 		cr, ok := c.creatives[id]
-		if ok && adServable(cr, p) && adRunsOn(cr, isoDay) {
+		if ok && adServable(cr, p) && adRunsOn(cr, isoDay) && !exclude[adOfferKey(cr)] {
 			elig = append(elig, cr)
 		}
 	}
@@ -539,10 +561,64 @@ func (c *AdCatalog) decide(ctx context.Context, slot, campaign, subscriber strin
 	if !known {
 		return d
 	}
+	exclude := c.lowerSlotOffers(ctx, slot, campaign, subscriber)
 	ver, at, pinned := c.resolvePin(ctx, campaign, slot)
 	d.version, d.pinned, d.pinDay = ver, pinned, isoWeekdayMT(at)
-	d.creative, d.picked = c.pick(slot, campaign, subscriber, ver, d.pinDay)
+	d.creative, d.picked = c.pick(slot, campaign, subscriber, ver, d.pinDay, exclude)
 	return d
+}
+
+// adOfferKey is what "the same offer" means across the slots of one email:
+// the offer_key (both variants of an offer share it); a house ad (or a row
+// with no offer_key) is its own key, so two different articles may show.
+func adOfferKey(cr AdCreative) string {
+	if cr.Status == AdStatusPlaceholder || strings.TrimSpace(cr.OfferKey) == "" {
+		return "id:" + cr.ID
+	}
+	return "offer:" + cr.OfferKey
+}
+
+// adSlotOrder splits "<group>-<n>" (ht-nl-gm-3 -> "ht-nl-gm", 3).
+func adSlotOrder(slot string) (string, int, bool) {
+	i := strings.LastIndex(slot, "-")
+	if i <= 0 || i == len(slot)-1 {
+		return "", 0, false
+	}
+	n := 0
+	for _, ch := range slot[i+1:] {
+		if ch < '0' || ch > '9' {
+			return "", 0, false
+		}
+		n = n*10 + int(ch-'0')
+		if n > 99 {
+			return "", 0, false
+		}
+	}
+	return slot[:i], n, n > 0
+}
+
+// lowerSlotOffers replays the picks of the lower-numbered slots of the same
+// group for this (campaign, subscriber), in order, each excluding the ones
+// before it, and returns their offer keys. One email therefore never shows
+// the same offer twice, and because every input is pinned (version + pin
+// day per campaign x slot) the image and the click recompute the same set.
+func (c *AdCatalog) lowerSlotOffers(ctx context.Context, slot, campaign, subscriber string) map[string]bool {
+	group, n, ok := adSlotOrder(slot)
+	if !ok || n <= 1 {
+		return nil
+	}
+	ex := map[string]bool{}
+	for k := 1; k < n; k++ {
+		lower := fmt.Sprintf("%s-%d", group, k)
+		if _, known := c.placement(lower); !known {
+			continue
+		}
+		ver, at, _ := c.resolvePin(ctx, campaign, lower)
+		if cr, picked := c.pick(lower, campaign, subscriber, ver, isoWeekdayMT(at), ex); picked {
+			ex[adOfferKey(cr)] = true
+		}
+	}
+	return ex
 }
 
 // withAdAttribution appends the Everflow sub-tags in the postback contract
