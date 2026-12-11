@@ -63,8 +63,8 @@ func TestAdPick_DeterministicAndWeighted(t *testing.T) {
 	c := testAdCatalog(adFriday)
 	counts := map[string]int{}
 	for i := 0; i < 3000; i++ {
-		a, ok := c.pick(adSlot, campUUID, adSub(i), 1, 5)
-		b, _ := c.pick(adSlot, campUUID, adSub(i), 1, 5)
+		a, ok := c.pick(adSlot, campUUID, adSub(i), 1, 5, nil)
+		b, _ := c.pick(adSlot, campUUID, adSub(i), 1, 5, nil)
 		if !ok || a.ID != b.ID {
 			t.Fatalf("pick not deterministic for sub %d: %q vs %q", i, a.ID, b.ID)
 		}
@@ -80,7 +80,7 @@ func TestAdPick_DeterministicAndWeighted(t *testing.T) {
 	}
 	// version 2 puts all weight on ign-adap-a
 	for i := 0; i < 200; i++ {
-		if a, _ := c.pick(adSlot, campUUID, adSub(i), 2, 5); a.ID != "ign-adap-a" {
+		if a, _ := c.pick(adSlot, campUUID, adSub(i), 2, 5, nil); a.ID != "ign-adap-a" {
 			t.Fatalf("v2 pick = %s", a.ID)
 		}
 	}
@@ -158,7 +158,7 @@ func TestAdWeekendEligibility(t *testing.T) {
 	// Pinned on Saturday: American Dream (M-F) is never picked.
 	sat := testAdCatalog(adSaturday)
 	for i := 0; i < 1000; i++ {
-		if a, _ := sat.pick(adSlot, campUUID, adSub(i), 1, isoWeekdayMT(adSaturday)); a.ID == "ign-adap-a" {
+		if a, _ := sat.pick(adSlot, campUUID, adSub(i), 1, isoWeekdayMT(adSaturday), nil); a.ID == "ign-adap-a" {
 			t.Fatalf("M-F creative picked on a Saturday pin")
 		}
 	}
@@ -296,5 +296,104 @@ func TestAdLakeEvent(t *testing.T) {
 	c := &Consumer{}
 	if err := c.processEvent(nil, clk); err != nil || len(got) != 1 || got[0].EventType != "ad_click" {
 		t.Fatalf("processEvent: err=%v rows=%d", err, len(got))
+	}
+}
+
+// threeSlotCatalog: slots -1/-2/-3 sharing one catalog of 4 offers (offer
+// "adap" has two variants) plus a house ad.
+func threeSlotCatalog(now time.Time) *AdCatalog {
+	c := newEmptyAdCatalog()
+	c.now = func() time.Time { return now }
+	ids := []string{"house-a", "adap-a", "adap-b", "oir-a", "pg-a", "fid-a"}
+	c.creatives = map[string]AdCreative{
+		"house-a": {ID: "house-a", OfferKey: "ht-house", Status: AdStatusPlaceholder, ImageURL: "https://img.example/h.png", DestURL: "https://www.historythinking.com/blog/a"},
+		"adap-a":  {ID: "adap-a", OfferKey: "adap", Status: AdStatusApproved, ImageURL: "https://img.example/aa.png", DestURL: "https://adv.example/adap"},
+		"adap-b":  {ID: "adap-b", OfferKey: "adap", Status: AdStatusApproved, ImageURL: "https://img.example/ab.png", DestURL: "https://adv.example/adap"},
+		"oir-a":   {ID: "oir-a", OfferKey: "oir", Status: AdStatusApproved, ImageURL: "https://img.example/o.png", DestURL: "https://adv.example/oir"},
+		"pg-a":    {ID: "pg-a", OfferKey: "pg", Status: AdStatusApproved, ImageURL: "https://img.example/p.png", DestURL: "https://adv.example/pg", DaysMT: []int{1, 2, 3, 4, 5}},
+		"fid-a":   {ID: "fid-a", OfferKey: "fid", Status: AdStatusApproved, ImageURL: "https://img.example/f.png", DestURL: "https://adv.example/fid"},
+	}
+	c.allocs = map[string]map[int]map[string]float64{}
+	for _, s := range []string{"ht-nl-gm-1", "ht-nl-gm-2", "ht-nl-gm-3"} {
+		p := defaultAdPlacements[s]
+		p.CreativeIDs = ids
+		c.placements[s] = p
+		c.allocs[s] = map[int]map[string]float64{1: {"house-a": 1, "adap-a": 3, "adap-b": 3, "oir-a": 1, "pg-a": 1, "fid-a": 1}}
+		c.current[s] = 1
+	}
+	return c
+}
+
+func TestAdThreeSlots_NeverTheSameOfferTwice(t *testing.T) {
+	for _, now := range []time.Time{adFriday, adSaturday} {
+		c := threeSlotCatalog(now)
+		for i := 0; i < 2000; i++ {
+			seen := map[string]bool{}
+			for _, s := range []string{"ht-nl-gm-1", "ht-nl-gm-2", "ht-nl-gm-3"} {
+				d := c.decide(t.Context(), s, campUUID, adSub(i))
+				if !d.picked {
+					t.Fatalf("%s sub %d: nothing picked", s, i)
+				}
+				k := adOfferKey(d.creative)
+				if seen[k] {
+					t.Fatalf("sub %d: offer %s shown twice (%s)", i, k, s)
+				}
+				seen[k] = true
+				if now.Equal(adSaturday) && d.creative.ID == "pg-a" {
+					t.Fatalf("pg-a is Mon-Fri only")
+				}
+			}
+		}
+	}
+}
+
+func TestAdThreeSlots_ClickMatchesImagePerSlot(t *testing.T) {
+	c := threeSlotCatalog(adFriday)
+	h := NewHandler(&capturePublisher{}, nil)
+	h.SetAdCatalog(c)
+	for i := 0; i < 50; i++ {
+		// out of order on purpose: slot 3 first, then 1, then 2
+		for _, s := range []string{"ht-nl-gm-3", "ht-nl-gm-1", "ht-nl-gm-2"} {
+			img := doAd(h, "i", s, campUUID, adSub(i), "")
+			clk := doAd(h, "c", s, campUUID, adSub(i), "")
+			want := c.decide(t.Context(), s, campUUID, adSub(i)).creative
+			if img.Header().Get("Location") != want.ImageURL {
+				t.Fatalf("%s sub %d: image %s want %s", s, i, img.Header().Get("Location"), want.ImageURL)
+			}
+			if got := clk.Header().Get("Location"); adHost(got) != adHost(want.DestURL) || adRawQuery(got) == "" ||
+				!regexp.MustCompile(`sub2=`+regexp.QuoteMeta(want.ID)+`(&|$)`).MatchString(adRawQuery(got)) {
+				t.Fatalf("%s sub %d: click %s does not match the image's creative %s", s, i, got, want.ID)
+			}
+		}
+	}
+}
+
+func TestAdThreeSlots_FallbackWhenOffersRunOut(t *testing.T) {
+	c := threeSlotCatalog(adFriday)
+	for _, s := range []string{"ht-nl-gm-1", "ht-nl-gm-2", "ht-nl-gm-3"} {
+		p := c.placements[s]
+		p.CreativeIDs = []string{"adap-a", "adap-b"} // a single offer for three slots
+		c.placements[s] = p
+	}
+	if d := c.decide(t.Context(), "ht-nl-gm-1", campUUID, adSub(1)); !d.picked {
+		t.Fatal("slot 1 must pick the one offer")
+	}
+	for _, s := range []string{"ht-nl-gm-2", "ht-nl-gm-3"} {
+		if d := c.decide(t.Context(), s, campUUID, adSub(1)); d.picked {
+			t.Fatalf("%s must fall back (offer already shown), picked %s", s, d.creative.ID)
+		}
+	}
+}
+
+func TestAdSlotOrder(t *testing.T) {
+	for in, want := range map[string]int{"ht-nl-gm-1": 1, "ht-nl-gm-3": 3, "x-12": 12} {
+		if g, n, ok := adSlotOrder(in); !ok || n != want || g == "" {
+			t.Fatalf("%s -> %q %d %t", in, g, n, ok)
+		}
+	}
+	for _, bad := range []string{"ht", "ht-", "ht-x", "-3", "ht-100"} {
+		if _, _, ok := adSlotOrder(bad); ok {
+			t.Fatalf("%q must not parse", bad)
+		}
 	}
 }
