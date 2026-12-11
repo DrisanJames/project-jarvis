@@ -27,6 +27,8 @@ func TestFamilyLane_NewsletterGuardRefusesEveryOfferShape(t *testing.T) {
 		"everflow hop":          `<a href="https://tracking.everflow.io/x">go</a>`,
 		"affiliate marker":      `<a href="https://site.com/aff/123">go</a>`,
 		"case-insensitive":      `<a href="https://WWW.CRATOOLPRO.COM/x">go</a>`,
+		"display-ad click":      `<a href="https://t.m.historythinking.com/track/ad/c/ht-nl-gm-1/c/s">ad</a>`,
+		"display-ad image":      `<img src="https://t.m.historythinking.com/track/ad/i/ht-nl-gm-1/c/s">`,
 		"empty":                 "   ",
 	}
 	for name, html := range bad {

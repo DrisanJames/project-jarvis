@@ -82,6 +82,7 @@ func IsFamilyLane(vertical string) bool {
 var newsletterBannedRE = regexp.MustCompile(`(?i)(` +
 	`cratoolpro\.com|eos57ytf\.com|k8k0hfdt\.com|xnonu\.com|muqes\.com|jyqye\.com|codefortwo\.com|` +
 	`everflow|trkclk|/aff/|[?&]aff=|` +
+	`/track/ad/[ic]/|` + // email display-ad slot (REQ 2026-12-11): ads run in the HT Gmail newsletter only
 	`https?://[^"'\s>]+/o/[^"'\s>]+/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}` +
 	`)`)
 
