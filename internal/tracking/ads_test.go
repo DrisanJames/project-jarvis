@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -97,7 +98,7 @@ func TestAdClickMatchesImpressionPick(t *testing.T) {
 		if img.Code != http.StatusFound {
 			t.Fatalf("image status %d", img.Code)
 		}
-		if cc := img.Header().Get("Cache-Control"); cc != adImageCacheControl {
+		if cc := img.Header().Get("Cache-Control"); !strings.Contains(cc, "no-store") || strings.Contains(cc, "max-age=86400") {
 			t.Fatalf("image Cache-Control %q", cc)
 		}
 		imp, _ := pub.last()

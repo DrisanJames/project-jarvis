@@ -177,7 +177,6 @@ const (
 	adPinCacheMax        = 50000
 	adSeenMax            = 200000
 	adPinTimeout         = 500 * time.Millisecond
-	adImageCacheControl  = "private, max-age=86400"
 )
 
 var denverLoc = func() *time.Location {
@@ -688,6 +687,11 @@ func isGoogleImageProxy(ua string) bool {
 // HandleAdImage — GET /track/ad/i/{slot}/{campaign}/{subscriber}: pick, record
 // the impression, 302 to the CDN image.
 func (h *Handler) HandleAdImage(w http.ResponseWriter, r *http.Request) {
+	// no-store on every exit: the URL is unique per (slot, campaign, subscriber),
+	// so Gmail's proxy must come back to us on each open instead of replaying a
+	// cached 302 — that request IS the impression/open signal. The pick is
+	// deterministic, so a re-fetch always resolves to the same creative.
+	writeNoStore(w)
 	slot, campaign, subscriber := adParams(r)
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -732,7 +736,6 @@ func (h *Handler) HandleAdImage(w http.ResponseWriter, r *http.Request) {
 	})
 	log.Printf("AD IMP slot=%s campaign=%s subscriber=%s creative=%s v=%d pinned=%t outcome=%s prefetch=%t",
 		slot, campaign, subscriber, creativeID, d.version, d.pinned, outcome, prefetch)
-	w.Header().Set("Cache-Control", adImageCacheControl)
 	http.Redirect(w, r, img, http.StatusFound)
 }
 
