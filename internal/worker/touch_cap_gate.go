@@ -52,7 +52,11 @@ const (
 	touchCapGateConfTTL = 60 * time.Second
 	touchCapGateMaxCap  = 12
 	touchCapGateBatch   = 500
-	touchCapGateStatus  = "touch_capped"
+	// touchCapGateStatus is DISTINCT from the agent's touch_capped/touch_capped_rsv: the agent never restores it
+	// (it is not one of its own marks), never counts it as a touch, and carries it to the next day from its daily
+	// carry job (agents.seslane.shadow gate_denials) — review 2026-12-12 findings 4 and 6.
+	touchCapGateStatus  = "touch_capped_gate"
+	touchCapGateFetchTO = 2 * time.Second
 )
 
 var touchCapDenver = func() *time.Location {
@@ -63,13 +67,18 @@ var touchCapDenver = func() *time.Location {
 	return loc
 }()
 
-// touchCapClaimScript: KEYS = one key per subscriber, ARGV = owner (campaign id), cap, ttl seconds. Returns 1/0 per key.
+// touchCapClaimScript: KEYS[1] = the org-day epoch key, KEYS[2..] = one key per subscriber; ARGV = owner (campaign id),
+// cap, ttl seconds, a fresh epoch token. Returns {epoch, 1/0 per subscriber}. The epoch key is created once per
+// org-day (SET NX): a process that later reads a DIFFERENT epoch knows the day's sets were lost (Redis restart or
+// failover) and reports it (EpochResets, /health) — the sets restart empty, so the day under-counts from then on.
 var touchCapClaimScript = redis.NewScript(`
 local owner = ARGV[1]
 local cap = tonumber(ARGV[2])
 local ttl = tonumber(ARGV[3])
-local out = {}
-for i, k in ipairs(KEYS) do
+redis.call('SET', KEYS[1], ARGV[4], 'NX', 'EX', ttl)
+local out = {redis.call('GET', KEYS[1])}
+for i = 2, #KEYS do
+  local k = KEYS[i]
   if redis.call('SISMEMBER', k, owner) == 1 then
     out[i] = 1
   elseif redis.call('SCARD', k) < cap then
@@ -122,8 +131,11 @@ type TouchCapGate struct {
 	conf     *TouchCapSetting
 	confAt   time.Time
 	confRead bool
+	fetching bool
+	confErr  string
+	epochs   map[string]string // org:day -> the epoch token this process first saw (Redis-loss detection)
 
-	Admitted, Denied, FailOpen atomic.Int64
+	Admitted, Denied, FailOpen, EpochResets atomic.Int64
 }
 
 type touchCapModeEntry struct {
@@ -133,7 +145,8 @@ type touchCapModeEntry struct {
 
 // NewTouchCapGate: fetch returns the setting document's bytes (S3 GetObject in production).
 func NewTouchCapGate(db *sql.DB, rdb redis.Scripter, fetch func(ctx context.Context) ([]byte, error)) *TouchCapGate {
-	return &TouchCapGate{db: db, rdb: rdb, fetch: fetch, now: time.Now, modes: map[uuid.UUID]touchCapModeEntry{}}
+	return &TouchCapGate{db: db, rdb: rdb, fetch: fetch, now: time.Now, modes: map[uuid.UUID]touchCapModeEntry{},
+		epochs: map[string]string{}}
 }
 
 // TouchCapS3Bucket / TouchCapS3Key: the agent's setting object (written by agents.seslane.shadow --touch-cap-set).
@@ -162,11 +175,8 @@ func SetTouchCapGate(g *TouchCapGate) { touchCapGatePtr.Store(g) }
 
 func currentTouchCapGate() *TouchCapGate { return touchCapGatePtr.Load() }
 
-// TouchCapGateInstalled: the admission gate is wired (the touch_cap lane may only go live when it is).
-func TouchCapGateInstalled() bool {
-	g := touchCapGatePtr.Load()
-	return g != nil && g.rdb != nil && g.db != nil
-}
+// TouchCapGateArmed: the installed gate's Armed (false when no gate is installed).
+func TouchCapGateArmed(ctx context.Context) (bool, string) { return touchCapGatePtr.Load().Armed(ctx) }
 
 func (g *TouchCapGate) live(ctx context.Context, org uuid.UUID) bool {
 	now := g.now()
@@ -191,14 +201,19 @@ func (g *TouchCapGate) live(ctx context.Context, org uuid.UUID) bool {
 func (g *TouchCapGate) setting(ctx context.Context) *TouchCapSetting {
 	now := g.now()
 	g.mu.Lock()
-	if g.confRead && now.Sub(g.confAt) < touchCapGateConfTTL {
+	// Fresh, or another wave is already re-reading it (single flight): use what we have. The S3 read runs inside a
+	// wave transaction, so it is bounded (touchCapGateFetchTO) and done by one caller at a time.
+	if (g.confRead && now.Sub(g.confAt) < touchCapGateConfTTL) || g.fetching {
 		c := g.conf
 		g.mu.Unlock()
 		return c
 	}
+	g.fetching = true
 	g.mu.Unlock()
+	fctx, cancel := context.WithTimeout(ctx, touchCapGateFetchTO)
+	defer cancel()
 	var next *TouchCapSetting
-	raw, err := g.fetch(ctx)
+	raw, err := g.fetch(fctx)
 	if err == nil {
 		var s TouchCapSetting
 		if jerr := json.Unmarshal(raw, &s); jerr == nil {
@@ -209,14 +224,55 @@ func (g *TouchCapGate) setting(ctx context.Context) *TouchCapSetting {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.fetching = false
 	if err != nil {
 		log.Printf("[TouchCapGate] setting unreadable (%v) — keeping the last good read (have=%v)", err, g.conf != nil)
-		g.confAt, g.confRead = now, true // retry after the TTL, not on every wave
+		g.confAt, g.confRead, g.confErr = now, true, err.Error() // retry after the TTL, not on every wave
 		return g.conf
 	}
-	g.conf, g.confAt, g.confRead = next, now, true
+	g.conf, g.confAt, g.confRead, g.confErr = next, now, true, ""
 	return next
 }
+
+// Prime reads the setting once at boot so the first waves never see "not read yet" (bounded by the fetch timeout).
+func (g *TouchCapGate) Prime(ctx context.Context) { g.setting(ctx) }
+
+// Armed: the gate is installed and the setting it last read arms some day (has enforce_from). The touch_cap lane may
+// only be set live when this holds (agent_modes.go) — "installed" alone is not "armed" (review 2026-12-12 finding 3).
+func (g *TouchCapGate) Armed(ctx context.Context) (bool, string) {
+	if g == nil || g.rdb == nil || g.db == nil {
+		return false, "gate not installed (no Redis at boot)"
+	}
+	g.mu.Lock()
+	g.confAt = time.Time{} // force a fresh read for the decision
+	g.mu.Unlock()
+	s := g.setting(ctx)
+	if s == nil || s.EnforceFrom == "" {
+		return false, "touch cap setting " + TouchCapS3Key + " unreadable or has no enforce_from"
+	}
+	return true, "armed from " + s.EnforceFrom
+}
+
+// Status is the /health touch_cap_gate block: counters since boot + the setting this process holds.
+func (g *TouchCapGate) Status() map[string]any {
+	if g == nil {
+		return map[string]any{"installed": false}
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	out := map[string]any{"installed": g.rdb != nil && g.db != nil, "admitted": g.Admitted.Load(), "denied": g.Denied.Load(),
+		"fail_open": g.FailOpen.Load(), "epoch_resets": g.EpochResets.Load(), "setting_error": g.confErr}
+	if g.conf != nil {
+		out["enforce_from"], out["default"], out["days"] = g.conf.EnforceFrom, g.conf.Default, g.conf.Days
+	}
+	if !g.confAt.IsZero() {
+		out["setting_read_at"] = g.confAt.UTC().Format(time.RFC3339)
+	}
+	return out
+}
+
+// CurrentTouchCapGateStatus for /health.
+func CurrentTouchCapGateStatus() map[string]any { return currentTouchCapGate().Status() }
 
 // touchCapWave is the gate resolved for one wave: cap > 0 = claim before queueing.
 type touchCapWave struct {
@@ -254,11 +310,20 @@ func (w *touchCapWave) claim(ctx context.Context, planIDs, subs []uuid.UUID) {
 	if len(planIDs) == 0 {
 		return
 	}
-	keys := make([]string, len(subs))
+	keys := make([]string, len(subs)+1)
+	keys[0] = fmt.Sprintf("tcap:%s:%s:epoch", w.org, w.day)
 	for i, s := range subs {
-		keys[i] = w.key(s)
+		keys[i+1] = w.key(s)
 	}
-	res, err := touchCapClaimScript.Run(ctx, w.g.rdb, keys, w.owner, w.cap, int(touchCapGateKeyTTL.Seconds())).Int64Slice()
+	raw, err := touchCapClaimScript.Run(ctx, w.g.rdb, keys, w.owner, w.cap, int(touchCapGateKeyTTL.Seconds()), uuid.NewString()).Slice()
+	var res []int64
+	if err == nil && len(raw) == len(planIDs)+1 {
+		w.g.epochCheck(w.org.String()+":"+w.day, fmt.Sprint(raw[0]))
+		for _, v := range raw[1:] {
+			n, _ := v.(int64)
+			res = append(res, n)
+		}
+	}
 	if err != nil || len(res) != len(planIDs) {
 		log.Printf("[TouchCapGate] claim failed for %d rows (campaign %s day %s): %v — admitting (fail open)", len(planIDs), w.owner, w.day, err)
 		w.g.FailOpen.Add(int64(len(planIDs)))
@@ -275,6 +340,23 @@ func (w *touchCapWave) claim(ctx context.Context, planIDs, subs []uuid.UUID) {
 		} else {
 			w.g.Denied.Add(1)
 		}
+	}
+}
+
+// epochCheck remembers the first epoch this process saw for an org-day; a different one later = the day's sets were
+// lost in Redis (restart/failover). Logged and counted on /health; the gate keeps working from the new, emptier sets.
+func (g *TouchCapGate) epochCheck(orgDay, epoch string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	prev, seen := g.epochs[orgDay]
+	if !seen {
+		g.epochs[orgDay] = epoch
+		return
+	}
+	if prev != epoch {
+		g.epochs[orgDay] = epoch
+		g.EpochResets.Add(1)
+		log.Printf("[TouchCapGate] EPOCH RESET %s: the day's touch sets were lost in Redis (restart/failover?) — admissions under-count from here; the agent tick still caps", orgDay)
 	}
 }
 

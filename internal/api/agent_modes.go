@@ -62,15 +62,16 @@ type agentLaneMode struct {
 // agentModeLiveRefused: lanes that may not be set live in this process (409, the reason). touch_cap (review
 // 2026-11-27): the cap was applied only by a periodic tick, so two cells enqueued at the same time could both admit
 // one person. Since 2026-12-12 every wave enqueue claims each person's touch atomically (worker/touch_cap_gate.go);
-// the refusal now stands only when that gate is not installed (no Redis at boot), because "live" could not keep its
-// promise without it.
-var touchCapGateInstalled = worker.TouchCapGateInstalled
+// the refusal now stands only when that gate is not ARMED (not installed — no Redis at boot — or its setting has no
+// enforce_from), because "live" could not keep its promise without it.
+var touchCapGateArmed = worker.TouchCapGateArmed
 
-const touchCapNoGate = "touch_cap cannot be set live in this process: the atomic admission gate is not installed (no Redis at boot — worker/touch_cap_gate.go). Shadow only."
-
-func agentModeLiveRefused(lane string) (string, bool) {
-	if lane == "touch_cap" && !touchCapGateInstalled() {
-		return touchCapNoGate, true
+func agentModeLiveRefused(ctx context.Context, lane string) (string, bool) {
+	if lane != "touch_cap" {
+		return "", false
+	}
+	if ok, why := touchCapGateArmed(ctx); !ok {
+		return "touch_cap cannot be set live: the atomic admission gate is not armed (" + why + "; worker/touch_cap_gate.go). Shadow only.", true
 	}
 	return "", false
 }
@@ -212,7 +213,7 @@ func (s *AgentModeService) handleSet(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusBadRequest, fmt.Sprintf("by (<=64) and reason (<=%d) are required", agentModeMaxText))
 		return
 	}
-	if why, refused := agentModeLiveRefused(lane); refused && req.Mode == "live" {
+	if why, refused := agentModeLiveRefused(r.Context(), lane); refused && req.Mode == "live" {
 		respondError(w, http.StatusConflict, why)
 		return
 	}

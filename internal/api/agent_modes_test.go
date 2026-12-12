@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -176,7 +177,7 @@ func TestAgentModes_TouchCapLiveRefused(t *testing.T) {
 	gateInstalledForTest(t, false)
 	r, mock := agentModeRouter(t)
 	rr := agentModeReq(r, http.MethodPut, "/agents/modes/touch_cap", `{"mode":"live","by":"op","reason":"x"}`)
-	if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "admission gate is not installed") {
+	if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "admission gate is not armed") {
 		t.Fatalf("touch_cap live: want 409 with the reason, got %d %s", rr.Code, rr.Body)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -219,7 +220,7 @@ func TestAgentModes_TouchCapLiveAcceptedWithGate(t *testing.T) {
 }
 
 func gateInstalledForTest(t *testing.T, on bool) {
-	prev := touchCapGateInstalled
-	touchCapGateInstalled = func() bool { return on }
-	t.Cleanup(func() { touchCapGateInstalled = prev })
+	prev := touchCapGateArmed
+	touchCapGateArmed = func(context.Context) (bool, string) { return on, "test" }
+	t.Cleanup(func() { touchCapGateArmed = prev })
 }

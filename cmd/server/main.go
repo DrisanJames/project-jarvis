@@ -883,11 +883,13 @@ func main() {
 			// touch for the Denver day atomically in Redis, so two cells enqueued at once cannot both admit a person past
 			// the cap the touch-cap agent enforces. Off unless agent_lane_modes touch_cap = live AND the agent's setting
 			// (s3://ignite-pmta-engine/jarvis-agents/control/touch_cap.json) arms the day. No Redis = no gate (and the
-			// lane cannot be set live: agent_modes.go asks worker.TouchCapGateInstalled).
+			// lane cannot be set live: agent_modes.go asks worker.TouchCapGateArmed).
 			if redisClient != nil {
 				if tcCfg, tcErr := awsconfig.LoadDefaultConfig(context.Background(), awsconfig.WithRegion("us-west-2")); tcErr == nil {
 					tcS3 := s3.NewFromConfig(tcCfg)
-					worker.SetTouchCapGate(worker.NewTouchCapGate(mailingDB, redisClient, worker.TouchCapS3Fetch(tcS3)))
+					tcGate := worker.NewTouchCapGate(mailingDB, redisClient, worker.TouchCapS3Fetch(tcS3))
+					tcGate.Prime(context.Background()) // read the setting once before the first wave (bounded, 2s)
+					worker.SetTouchCapGate(tcGate)
 					log.Println("Touch-cap admission gate installed (Redis claim per person per Denver day; armed by the touch_cap lane + setting)")
 				} else {
 					log.Printf("Touch-cap admission gate NOT installed: aws config: %v", tcErr)
