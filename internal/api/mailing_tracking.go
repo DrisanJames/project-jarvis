@@ -1100,6 +1100,9 @@ func (svc *MailingService) HandleInboundMailtoUnsubscribe(w http.ResponseWriter,
 	plusIdx := strings.Index(localPart, "+")
 	if plusIdx < 0 || !strings.HasPrefix(strings.ToLower(localPart), "unsub+") {
 		log.Printf("INBOUND UNSUB: not an unsub address: %s", logger.RedactEmail(recipient))
+		if envelope.Message != "" {
+			logInboundReplyShadow(envelope.Message, recipient) // SHADOW: counts only, no reply/forward
+		}
 		w.WriteHeader(http.StatusOK)
 		return
 	}
