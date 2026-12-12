@@ -131,9 +131,9 @@ func (s *AgentModeService) handleTouchCapApply(w http.ResponseWriter, r *http.Re
 		respondError(w, http.StatusBadRequest, "subscriber_ids: not a uuid: "+bad)
 		return
 	}
-	// This build refuses the live cap outright (agentModeLiveRefused): a row
-	// set live by hand-written SQL must not reach the apply either.
-	if why, refused := agentModeLiveRefused[touchCapLane]; refused {
+	// Without the atomic admission gate the live cap is refused (agentModeLiveRefused): a row set live by
+	// hand-written SQL must not reach the apply either.
+	if why, refused := agentModeLiveRefused(touchCapLane); refused {
 		respondError(w, http.StatusConflict, why+" — nothing applied")
 		return
 	}

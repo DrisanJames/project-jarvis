@@ -170,12 +170,13 @@ func TestAgentModes_GetNeedsNoAdminKey(t *testing.T) {
 	}
 }
 
-// Review 2026-11-27: touch_cap → live is refused (409) and never touches the
+// Without the admission gate installed (no Redis at boot), touch_cap → live is refused (409) and never touches the
 // database; touch_cap → shadow and other lanes → live still go through.
 func TestAgentModes_TouchCapLiveRefused(t *testing.T) {
+	gateInstalledForTest(t, false)
 	r, mock := agentModeRouter(t)
 	rr := agentModeReq(r, http.MethodPut, "/agents/modes/touch_cap", `{"mode":"live","by":"op","reason":"x"}`)
-	if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "concurrent admission is not atomic") {
+	if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "admission gate is not installed") {
 		t.Fatalf("touch_cap live: want 409 with the reason, got %d %s", rr.Code, rr.Body)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -196,4 +197,29 @@ func TestAgentModes_TouchCapLiveRefused(t *testing.T) {
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// With the gate installed, touch_cap → live is written like any other lane.
+func TestAgentModes_TouchCapLiveAcceptedWithGate(t *testing.T) {
+	gateInstalledForTest(t, true)
+	r, mock := agentModeRouter(t)
+	mock.ExpectBegin()
+	mock.ExpectQuery(`FOR UPDATE`).WillReturnRows(sqlmock.NewRows([]string{"mode"}).AddRow("shadow"))
+	mock.ExpectExec(`UPDATE agent_lane_modes SET mode = \$3`).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`INSERT INTO data_pipeline_agent_log`).WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectQuery(`FROM agent_lane_modes WHERE org_id = \$1 AND lane = \$2`).
+		WillReturnRows(sqlmock.NewRows(agentModeCols).AddRow("touch_cap", "live", "", "op", "x", "z"))
+	mock.ExpectCommit()
+	if rr := agentModeReq(r, http.MethodPut, "/agents/modes/touch_cap", `{"mode":"live","by":"op","reason":"x"}`); rr.Code != http.StatusOK {
+		t.Fatalf("touch_cap live with gate: want 200, got %d %s", rr.Code, rr.Body)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func gateInstalledForTest(t *testing.T, on bool) {
+	prev := touchCapGateInstalled
+	touchCapGateInstalled = func() bool { return on }
+	t.Cleanup(func() { touchCapGateInstalled = prev })
 }
