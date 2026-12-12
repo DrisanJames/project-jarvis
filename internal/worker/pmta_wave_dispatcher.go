@@ -372,6 +372,7 @@ func enqueuePMTAWave(ctx context.Context, db *sql.DB, waveID string, capChecker 
 		routeToKafka:   routeToKafka,
 		waveSlotBucket: waveSlotBucket,
 		perWaveCap:     perWaveCap,
+		touchCap:       currentTouchCapGate().forWave(ctx, orgID, campaignID, scheduledAt),
 	}
 
 	var queuedCount, skippedCount, capSkippedCount, reserveUsedCount int
@@ -574,6 +575,9 @@ type waveEnqueueParams struct {
 	// perWaveCap is the max touches per subscriber per slot (0 = disabled).
 	waveSlotBucket string
 	perWaveCap     int
+	// touchCap is the cross-brand touch-cap admission gate for this wave (touch_cap_gate.go); nil = off, and the
+	// enqueue loops are then unchanged.
+	touchCap *touchCapWave
 }
 
 // enqueueWaveRowAtATime is the legacy enqueue path (pre set-based cutover):
@@ -639,7 +643,7 @@ func enqueueWaveRowAtATime(ctx context.Context, tx *sql.Tx, capChecker *mailing.
 		candidates = append(candidates, rec)
 	}
 
-	var waveSlotSkipped int
+	var waveSlotSkipped, touchCapped int
 	for _, rec := range candidates {
 		// Stop as soon as we've satisfied the wave's planned size. The
 		// cap-aware path over-pulls candidates so this is the early-exit
@@ -710,6 +714,18 @@ func enqueueWaveRowAtATime(ctx context.Context, tx *sql.Tx, capChecker *mailing.
 				waveSlotSkipped++
 				continue
 			}
+		}
+
+		// Cross-brand touch cap (touch_cap_gate.go): the LAST check before queueing, claimed one row at a time here.
+		if p.touchCap != nil && !p.touchCap.admit(ctx, rec.recordID, rec.subscriberID, nil) {
+			if _, execErr := tx.ExecContext(ctx,
+				`UPDATE mailing_campaign_plan_recipients SET status = '`+touchCapGateStatus+`' WHERE id = $1 AND status IN ('selected','reserve')`,
+				rec.recordID,
+			); execErr != nil {
+				return 0, 0, 0, 0, execErr
+			}
+			touchCapped++
+			continue
 		}
 
 		seed := computeMutationSeed(rec.subscriberID, p.waveID)
@@ -799,8 +815,36 @@ func enqueueWaveRowAtATime(ctx context.Context, tx *sql.Tx, capChecker *mailing.
 		log.Printf("[WaveEnqueue] wave %s slot=%s: per_wave_skipped=%d (1-touch-per-wave, cap=%d)",
 			p.waveID, p.waveSlotBucket, waveSlotSkipped, p.perWaveCap)
 	}
+	logTouchCapped(p, touchCapped)
 
 	return queuedCount, skippedCount, capSkippedCount, reserveUsedCount, nil
+}
+
+// logTouchCapped writes one line per wave the touch-cap gate denied rows on.
+func logTouchCapped(p waveEnqueueParams, n int) {
+	if n > 0 && p.touchCap != nil {
+		log.Printf("[WaveEnqueue] wave %s campaign %s: touch_capped=%d (cross-brand touch cap %d, Denver day %s)",
+			p.waveID, p.campaignID, n, p.touchCap.cap, p.touchCap.day)
+	}
+}
+
+// setBasedTouchCapAhead: the next rows from `from` that pass the PURE compliance filters (subscriber status,
+// suppression — exactly the checks the set-based loop applies before the touch-cap claim), at most `limit` of them.
+func setBasedTouchCapAhead(candidates []setBasedCandidate, from, limit int) func(int) ([]uuid.UUID, []uuid.UUID) {
+	return func(max int) ([]uuid.UUID, []uuid.UUID) {
+		if limit < max {
+			max = limit
+		}
+		var ids, subs []uuid.UUID
+		for j := from; j < len(candidates) && len(ids) < max; j++ {
+			c := candidates[j]
+			if (c.subscriberStatus != "active" && c.subscriberStatus != "confirmed") || c.suppressed {
+				continue
+			}
+			ids, subs = append(ids, c.recordID), append(subs, c.subscriberID)
+		}
+		return ids, subs
+	}
 }
 
 // setBasedCandidate is one claimed plan_recipient row plus the compliance
@@ -912,11 +956,15 @@ func enqueueWaveSetBased(ctx context.Context, tx *sql.Tx, db *sql.DB, capChecker
 		queueIDs, subscriberIDs, subjects, isps, sourceTypes, idemKeys, queuedPlanIDs []string
 		ranks                                                                         []int64
 		sourceIDs                                                                     []sql.NullString
-		skippedPlanIDs, capSkippedPlanIDs                                             []string
+		skippedPlanIDs, capSkippedPlanIDs, touchCappedPlanIDs                         []string
 		waveSlotSkipped                                                               int
 		abSnapIDs, abCreativeIDs                                                      []string // parallel to queueIDs when abVariants active
 	)
-	for _, rec := range candidates {
+	// The touch-cap claim is batched one script call per touchCapGateBatch rows when no non-pure check (cap-aware
+	// Peek, per-wave claim) can still drop a row after it: then every row in the look-ahead is certain to be reached
+	// and either queued or denied, so no claim is taken for a row that is never queued.
+	touchCapBatchable := !p.useCapAware && !(p.perWaveCap > 0 && capChecker != nil)
+	for i, rec := range candidates {
 		if queuedCount >= p.remaining {
 			break
 		}
@@ -950,6 +998,18 @@ func enqueueWaveSetBased(ctx context.Context, tx *sql.Tx, db *sql.DB, capChecker
 				capSkippedPlanIDs = append(capSkippedPlanIDs, rec.recordID.String())
 				capSkippedCount++
 				waveSlotSkipped++
+				continue
+			}
+		}
+
+		// Cross-brand touch cap (touch_cap_gate.go): the LAST check before queueing.
+		if p.touchCap != nil {
+			var ahead func(int) ([]uuid.UUID, []uuid.UUID)
+			if touchCapBatchable {
+				ahead = setBasedTouchCapAhead(candidates, i+1, p.remaining-queuedCount-1)
+			}
+			if !p.touchCap.admit(ctx, rec.recordID, rec.subscriberID, ahead) {
+				touchCappedPlanIDs = append(touchCappedPlanIDs, rec.recordID.String())
 				continue
 			}
 		}
@@ -1030,6 +1090,14 @@ func enqueueWaveSetBased(ctx context.Context, tx *sql.Tx, db *sql.DB, capChecker
 			pq.Array(capSkippedPlanIDs)); err != nil {
 			return 0, 0, 0, 0, err
 		}
+	}
+	if len(touchCappedPlanIDs) > 0 {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE mailing_campaign_plan_recipients SET status = '`+touchCapGateStatus+`' WHERE id = ANY($1::uuid[]) AND status IN ('selected','reserve')`,
+			pq.Array(touchCappedPlanIDs)); err != nil {
+			return 0, 0, 0, 0, err
+		}
+		logTouchCapped(p, len(touchCappedPlanIDs))
 	}
 	if len(queueIDs) > 0 && len(abVariants) > 0 {
 		// A/B branch: per-row content_snapshot_id + creative_id (= ab_variant id)

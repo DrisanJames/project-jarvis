@@ -151,18 +151,17 @@ func TestPredispatchSwapCarriesTouchCap(t *testing.T) {
 // allowTouchCapLiveForTest lifts this build's refusal for one test, so the
 // apply logic stays covered for the build that adds atomic admission.
 func allowTouchCapLiveForTest(t *testing.T) {
-	why := agentModeLiveRefused[touchCapLane]
-	delete(agentModeLiveRefused, touchCapLane)
-	t.Cleanup(func() { agentModeLiveRefused[touchCapLane] = why })
+	gateInstalledForTest(t, true)
 }
 
-// This build: apply refuses even when the lane row reads live (hand-set by SQL).
-func TestTouchCapApply_RefusedInThisBuildEvenIfRowLive(t *testing.T) {
+// No gate installed: apply refuses even when the lane row reads live (hand-set by SQL).
+func TestTouchCapApply_RefusedWithoutGateEvenIfRowLive(t *testing.T) {
+	gateInstalledForTest(t, false)
 	r, mock := agentModeRouter(t)
 	rr := agentModeReq(r, http.MethodPost, "/agents/touch-cap/apply",
 		`{"campaign_id":"aaaaaaaa-0000-0000-0000-000000000001","subscriber_ids":["bbbbbbbb-0000-0000-0000-000000000001"],"by":"op","reason":"x"}`)
-	if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "not atomic") {
-		t.Fatalf("want 409 not atomic, got %d %s", rr.Code, rr.Body)
+	if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "admission gate is not installed") {
+		t.Fatalf("want 409 no gate, got %d %s", rr.Code, rr.Body)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)

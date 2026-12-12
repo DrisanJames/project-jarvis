@@ -29,6 +29,8 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+
+	"github.com/ignite/sparkpost-monitor/internal/worker"
 )
 
 // AgentModeService serves agent_lane_modes.
@@ -57,13 +59,20 @@ type agentLaneMode struct {
 	UpdatedAt   string `json:"updated_at"`
 }
 
-// agentModeLiveRefused: lanes this build refuses to set live (409, the reason
-// below). touch_cap (2026-11-27 review): two brands' cells refreshed at the same
-// time each admit the same person — the cap is applied by a periodic tick, not
-// at enqueue, so "live" could not keep its promise. It stays shadow until an
-// atomic per-person admission check exists in EnqueuePMTAWave.
-var agentModeLiveRefused = map[string]string{
-	"touch_cap": "touch_cap cannot be set live in this build: concurrent admission is not atomic (two cells refreshed at the same time can both admit one person; the cap is applied by a periodic tick, not at enqueue). Shadow only.",
+// agentModeLiveRefused: lanes that may not be set live in this process (409, the reason). touch_cap (review
+// 2026-11-27): the cap was applied only by a periodic tick, so two cells enqueued at the same time could both admit
+// one person. Since 2026-12-12 every wave enqueue claims each person's touch atomically (worker/touch_cap_gate.go);
+// the refusal now stands only when that gate is not installed (no Redis at boot), because "live" could not keep its
+// promise without it.
+var touchCapGateInstalled = worker.TouchCapGateInstalled
+
+const touchCapNoGate = "touch_cap cannot be set live in this process: the atomic admission gate is not installed (no Redis at boot — worker/touch_cap_gate.go). Shadow only."
+
+func agentModeLiveRefused(lane string) (string, bool) {
+	if lane == "touch_cap" && !touchCapGateInstalled() {
+		return touchCapNoGate, true
+	}
+	return "", false
 }
 
 type agentModeSetRequest struct {
@@ -203,7 +212,7 @@ func (s *AgentModeService) handleSet(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusBadRequest, fmt.Sprintf("by (<=64) and reason (<=%d) are required", agentModeMaxText))
 		return
 	}
-	if why, refused := agentModeLiveRefused[lane]; refused && req.Mode == "live" {
+	if why, refused := agentModeLiveRefused(lane); refused && req.Mode == "live" {
 		respondError(w, http.StatusConflict, why)
 		return
 	}

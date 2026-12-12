@@ -879,6 +879,23 @@ func main() {
 				log.Println("Cross-brand daily cap DISABLED via DISABLE_CROSS_BRAND_CAP env var")
 			}
 
+			// Cross-brand TOUCH cap admission gate (worker/touch_cap_gate.go): every wave enqueue claims each person's
+			// touch for the Denver day atomically in Redis, so two cells enqueued at once cannot both admit a person past
+			// the cap the touch-cap agent enforces. Off unless agent_lane_modes touch_cap = live AND the agent's setting
+			// (s3://ignite-pmta-engine/jarvis-agents/control/touch_cap.json) arms the day. No Redis = no gate (and the
+			// lane cannot be set live: agent_modes.go asks worker.TouchCapGateInstalled).
+			if redisClient != nil {
+				if tcCfg, tcErr := awsconfig.LoadDefaultConfig(context.Background(), awsconfig.WithRegion("us-west-2")); tcErr == nil {
+					tcS3 := s3.NewFromConfig(tcCfg)
+					worker.SetTouchCapGate(worker.NewTouchCapGate(mailingDB, redisClient, worker.TouchCapS3Fetch(tcS3)))
+					log.Println("Touch-cap admission gate installed (Redis claim per person per Denver day; armed by the touch_cap lane + setting)")
+				} else {
+					log.Printf("Touch-cap admission gate NOT installed: aws config: %v", tcErr)
+				}
+			} else {
+				log.Println("Touch-cap admission gate NOT installed: no Redis")
+			}
+
 			// Durable injection outbox state machine. Controlled by
 			// mailing.outbox_mode in config.yaml (or OUTBOX_MODE env var).
 			// "legacy" preserves historic pending->sending->sent flow;
