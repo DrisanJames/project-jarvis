@@ -424,6 +424,11 @@ func (g *TouchCapGate) Status() map[string]any {
 	return out
 }
 
+// TouchCapGateSelfTest: the installed gate's SelfTest (error when no gate is installed).
+func TouchCapGateSelfTest(ctx context.Context, n, cap int) ([]bool, error) {
+	return touchCapGatePtr.Load().SelfTest(ctx, n, cap)
+}
+
 // CurrentTouchCapGateStatus for /health.
 func CurrentTouchCapGateStatus() map[string]any { return currentTouchCapGate().Status() }
 

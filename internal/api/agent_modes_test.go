@@ -224,3 +224,26 @@ func gateInstalledForTest(t *testing.T, on bool) {
 	touchCapGateArmed = func(context.Context) (bool, string) { return on, "test" }
 	t.Cleanup(func() { touchCapGateArmed = prev })
 }
+
+func TestTouchCapSelfTestEndpointValidatesAndReports(t *testing.T) {
+	old := touchCapSelfTest
+	defer func() { touchCapSelfTest = old }()
+	touchCapSelfTest = func(_ context.Context, n, c int) ([]bool, error) {
+		out := make([]bool, n)
+		for i := range out {
+			out[i] = i < c
+		}
+		return out, nil
+	}
+	s := &AgentModeService{}
+	for body, want := range map[string]int{`{"n":7,"cap":5}`: 200, `{"n":0,"cap":5}`: 400, `{"n":7,"cap":40}`: 400} {
+		rr := httptest.NewRecorder()
+		s.handleTouchCapSelfTest(rr, httptest.NewRequest("POST", "/touch-cap/selftest", strings.NewReader(body)))
+		if rr.Code != want {
+			t.Fatalf("%s: got %d want %d", body, rr.Code, want)
+		}
+		if want == 200 && !strings.Contains(rr.Body.String(), `"admitted":5`) {
+			t.Fatalf("body %s", rr.Body.String())
+		}
+	}
+}
