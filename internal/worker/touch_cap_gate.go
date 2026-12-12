@@ -10,10 +10,12 @@ package worker
 // every row EnqueuePMTAWave is about to queue first claims one of the person's touches for the Denver day of the
 // wave, in ONE atomic Redis script per batch:
 //
-//	key   tcap:{org}:{YYYY-MM-DD}:{subscriber}   (a SET of campaign ids, TTL 50h)
-//	claim if the campaign is already a member -> admit (idempotent retry of the same campaign/wave)
-//	      elif SCARD < cap                    -> SADD campaign, admit
-//	      else                                -> deny (the plan row becomes touch_capped, never queued)
+//	key   tc:{org first 8 hex}:{yymmdd}:{subscriber}  (a string of 8-byte campaign ids; EXAT end of Denver day + 2h)
+//	claim if the campaign already holds a touch -> admit (idempotent retry of the same campaign/wave)
+//	      elif held touches < cap               -> append the campaign, admit
+//	      else                                  -> deny (the plan row becomes touch_capped_gate, never queued)
+//	Staged arm: setting.brands (apex allow-list; empty = every brand) and setting.control_hex (subscriber-id first hex):
+//	rows outside them are COUNTED, never denied.
 //
 // Redis executes a script atomically, so two waves enqueuing the same person concurrently are serialised on the key:
 // at cap-1, exactly one of them is admitted. Membership by campaign id (not a counter) makes a retried enqueue of the
@@ -368,7 +370,9 @@ func (g *TouchCapGate) sampleEvictions(ctx context.Context) {
 			if !g.evictedSampled.Load() {
 				g.evictedFirst.Store(n)
 				g.evictedSampled.Store(true)
-			} else if n > g.evictedLast.Load() && g.evictedLast.Load() > 0 {
+			} else if n < g.evictedLast.Load() { // Redis counter reset (resize/restart): rebase, keep detecting growth
+				g.evictedFirst.Store(n - (g.evictedLast.Load() - g.evictedFirst.Load()))
+			} else if n > g.evictedLast.Load() {
 				log.Printf("[TouchCapGate] REDIS EVICTING: evicted_keys %d -> %d — gate person keys may be under-counting", g.evictedLast.Load(), n)
 			}
 			g.evictedLast.Store(n)
@@ -499,7 +503,7 @@ func (w *touchCapWave) claim(ctx context.Context, planIDs, subs []uuid.UUID) {
 		}
 	}
 	if err != nil || len(res) != len(planIDs) {
-		log.Printf("[TouchCapGate] claim failed for %d rows (campaign %s day %s): %v — admitting (fail open)", len(planIDs), w.owner, w.day, err)
+		log.Printf("[TouchCapGate] claim failed for %d rows (campaign %x day %s): %v — admitting (fail open)", len(planIDs), w.owner, w.day, err)
 		w.g.FailOpen.Add(int64(len(planIDs)))
 		for _, id := range planIDs {
 			w.decided[id] = true
