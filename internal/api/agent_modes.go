@@ -66,6 +66,9 @@ type agentLaneMode struct {
 // enforce_from), because "live" could not keep its promise without it.
 var touchCapGateArmed = worker.TouchCapGateArmed
 
+// touchCapSelfTest: the installed gate's SelfTest (test seam).
+var touchCapSelfTest = worker.TouchCapGateSelfTest
+
 func agentModeLiveRefused(ctx context.Context, lane string) (string, bool) {
 	if lane != "touch_cap" {
 		return "", false

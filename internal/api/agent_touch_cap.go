@@ -60,6 +60,33 @@ type touchCapRevertRequest struct {
 func (s *AgentModeService) touchCapRoutes(r chi.Router) {
 	r.With(agentModeAdminOnly).Post("/touch-cap/apply", s.handleTouchCapApply)
 	r.With(agentModeAdminOnly).Post("/touch-cap/revert", s.handleTouchCapRevert)
+	r.With(agentModeAdminOnly).Post("/touch-cap/selftest", s.handleTouchCapSelfTest)
+}
+
+// handleTouchCapSelfTest: POST /touch-cap/selftest {"n":7,"cap":5} — runs the production claim script on the live Redis
+// under a throw-away namespace (one synthetic person, n synthetic campaigns), deletes the keys, returns the verdicts.
+// Touches no subscriber, plan row or real key. The prod proof of the gate (operator 2026-12-12).
+func (s *AgentModeService) handleTouchCapSelfTest(w http.ResponseWriter, r *http.Request) {
+	var body struct{ N, Cap int }
+	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<10)).Decode(&body)
+	if body.N < 1 || body.N > 20 || body.Cap < 1 || body.Cap > 12 {
+		respondJSON(w, http.StatusBadRequest, map[string]any{"error": "n must be 1..20 and cap 1..12"})
+		return
+	}
+	got, err := touchCapSelfTest(r.Context(), body.N, body.Cap)
+	admitted := 0
+	for _, ok := range got {
+		if ok {
+			admitted++
+		}
+	}
+	out := map[string]any{"n": body.N, "cap": body.Cap, "verdicts": got, "admitted": admitted, "denied": len(got) - admitted}
+	if err != nil {
+		out["error"] = err.Error()
+		respondJSON(w, http.StatusServiceUnavailable, out)
+		return
+	}
+	respondJSON(w, http.StatusOK, out)
 }
 
 // touchCapUUIDs validates every id; returns the first bad one.
