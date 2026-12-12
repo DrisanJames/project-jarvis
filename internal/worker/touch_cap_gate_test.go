@@ -227,7 +227,7 @@ func TestEnqueueWaveSetBased_TouchCapDeniesOverCapPerson(t *testing.T) {
 			AddRow(uuid.New().String(), ok1.String(), "a@x.com", "yahoo", 1, "segment", nil, "selected", "active", false).
 			AddRow(uuid.New().String(), over.String(), "b@x.com", "yahoo", 2, "segment", nil, "selected", "active", false).
 			AddRow(uuid.New().String(), ok2.String(), "c@x.com", "yahoo", 3, "segment", nil, "selected", "active", false))
-	mock.ExpectExec(`SET status = 'touch_capped' WHERE id = ANY`).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`SET status = 'touch_capped_gate' WHERE id = ANY`).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec(`(?s)INSERT INTO mailing_campaign_queue`).WillReturnResult(sqlmock.NewResult(0, 2))
 	mock.ExpectExec(`SET status = 'queued', queued_at = NOW\(\)`).WillReturnResult(sqlmock.NewResult(0, 2))
 	tx, err := db.Begin()
@@ -276,3 +276,107 @@ func TestEnqueueWaveSetBased_NoGateUnchanged(t *testing.T) {
 }
 
 var _ = sql.ErrNoRows
+
+// NEGATIVE CONTROL for the race: the same rule done as two round trips (SCARD, then SADD) — the shape the script
+// replaces — admits every concurrent campaign once they all read before any writes. The script above admits one.
+func TestTouchCapGate_NonAtomicCheckThenSetOverAdmits(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer rdb.Close()
+	ctx, key := context.Background(), "tcap:negctl"
+	for i := 0; i < 4; i++ {
+		rdb.SAdd(ctx, key, uuid.NewString())
+	}
+	const n = 8
+	var read, wg sync.WaitGroup
+	read.Add(n)
+	admitted := make([]bool, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			c := rdb.SCard(ctx, key).Val()
+			read.Done()
+			read.Wait() // every campaign has read 4 before any writes
+			if c < 5 {
+				rdb.SAdd(ctx, key, uuid.NewString())
+				admitted[i] = true
+			}
+		}(i)
+	}
+	wg.Wait()
+	got := 0
+	for _, a := range admitted {
+		if a {
+			got++
+		}
+	}
+	if got != n {
+		t.Fatalf("negative control: the non-atomic check-then-set should over-admit all %d, got %d", n, got)
+	}
+	if m := rdb.SCard(ctx, key).Val(); m != 4+n {
+		t.Fatalf("negative control: want %d members (cap 5 broken), got %d", 4+n, m)
+	}
+}
+
+// A Redis restart mid-day (the day's sets lost) is detected and counted.
+func TestTouchCapGate_EpochResetDetected(t *testing.T) {
+	g, mr, _ := tcGate(t, "live", tcArmed)
+	ctx, org := context.Background(), uuid.New()
+	g.forWave(ctx, org, uuid.New(), tcWaveAt).admit(ctx, uuid.New(), uuid.New(), nil)
+	g.forWave(ctx, org, uuid.New(), tcWaveAt).admit(ctx, uuid.New(), uuid.New(), nil)
+	if g.EpochResets.Load() != 0 {
+		t.Fatal("no reset yet")
+	}
+	mr.FlushAll()
+	g.forWave(ctx, org, uuid.New(), tcWaveAt).admit(ctx, uuid.New(), uuid.New(), nil)
+	if g.EpochResets.Load() != 1 {
+		t.Fatalf("want 1 epoch reset after the sets were lost, got %d", g.EpochResets.Load())
+	}
+	if st := g.Status(); st["epoch_resets"].(int64) != 1 || st["enforce_from"] != "2026-12-13" {
+		t.Fatalf("status: %v", st)
+	}
+}
+
+// Installed is not armed: no enforce_from (or unreadable) = the lane may not go live.
+func TestTouchCapGate_Armed(t *testing.T) {
+	g, _, _ := tcGate(t, "live", `{"default":5}`)
+	if ok, _ := g.Armed(context.Background()); ok {
+		t.Fatal("a setting without enforce_from must not arm")
+	}
+	g2, _, _ := tcGate(t, "live", tcArmed)
+	if ok, why := g2.Armed(context.Background()); !ok {
+		t.Fatalf("armed setting: %s", why)
+	}
+	var none *TouchCapGate
+	if ok, _ := none.Armed(context.Background()); ok {
+		t.Fatal("no gate must not arm")
+	}
+}
+
+// The S3 read is bounded and single-flight: a slow fetch never runs twice at once.
+func TestTouchCapGate_SettingFetchBoundedSingleFlight(t *testing.T) {
+	g, _, _ := tcGate(t, "live", tcArmed)
+	var calls int32
+	var mu sync.Mutex
+	g.fetch = func(ctx context.Context) ([]byte, error) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		<-ctx.Done() // never answers: only the timeout ends it
+		return nil, ctx.Err()
+	}
+	start := time.Now()
+	var wg sync.WaitGroup
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); g.setting(context.Background()) }()
+	}
+	wg.Wait()
+	if el := time.Since(start); el > touchCapGateFetchTO+time.Second {
+		t.Fatalf("fetch not bounded: %v", el)
+	}
+	if calls != 1 {
+		t.Fatalf("want 1 fetch in flight, got %d", calls)
+	}
+}

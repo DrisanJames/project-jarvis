@@ -133,7 +133,7 @@ func (s *AgentModeService) handleTouchCapApply(w http.ResponseWriter, r *http.Re
 	}
 	// Without the atomic admission gate the live cap is refused (agentModeLiveRefused): a row set live by
 	// hand-written SQL must not reach the apply either.
-	if why, refused := agentModeLiveRefused(touchCapLane); refused {
+	if why, refused := agentModeLiveRefused(r.Context(), touchCapLane); refused {
 		respondError(w, http.StatusConflict, why+" — nothing applied")
 		return
 	}

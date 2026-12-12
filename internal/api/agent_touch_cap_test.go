@@ -160,7 +160,7 @@ func TestTouchCapApply_RefusedWithoutGateEvenIfRowLive(t *testing.T) {
 	r, mock := agentModeRouter(t)
 	rr := agentModeReq(r, http.MethodPost, "/agents/touch-cap/apply",
 		`{"campaign_id":"aaaaaaaa-0000-0000-0000-000000000001","subscriber_ids":["bbbbbbbb-0000-0000-0000-000000000001"],"by":"op","reason":"x"}`)
-	if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "admission gate is not installed") {
+	if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "admission gate is not armed") {
 		t.Fatalf("want 409 no gate, got %d %s", rr.Code, rr.Body)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
