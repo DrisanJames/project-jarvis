@@ -889,6 +889,7 @@ func main() {
 					tcS3 := s3.NewFromConfig(tcCfg)
 					tcGate := worker.NewTouchCapGate(mailingDB, redisClient, worker.TouchCapS3Fetch(tcS3))
 					tcGate.Prime(context.Background()) // read the setting once before the first wave (bounded, 2s)
+					go tcGate.Watch(context.Background(), time.Minute) // Redis evicted_keys -> /health.touch_cap_gate
 					worker.SetTouchCapGate(tcGate)
 					log.Println("Touch-cap admission gate installed (Redis claim per person per Denver day; armed by the touch_cap lane + setting)")
 				} else {

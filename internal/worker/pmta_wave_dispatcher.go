@@ -372,7 +372,7 @@ func enqueuePMTAWave(ctx context.Context, db *sql.DB, waveID string, capChecker 
 		routeToKafka:   routeToKafka,
 		waveSlotBucket: waveSlotBucket,
 		perWaveCap:     perWaveCap,
-		touchCap:       currentTouchCapGate().forWave(ctx, orgID, campaignID, scheduledAt),
+		touchCap:       currentTouchCapGate().forWave(ctx, orgID, campaignID, scheduledAt, touchCapDomain(planSendingDomain, sendingDomain)),
 	}
 
 	var queuedCount, skippedCount, capSkippedCount, reserveUsedCount int
@@ -818,6 +818,14 @@ func enqueueWaveRowAtATime(ctx context.Context, tx *sql.Tx, capChecker *mailing.
 	logTouchCapped(p, touchCapped)
 
 	return queuedCount, skippedCount, capSkippedCount, reserveUsedCount, nil
+}
+
+// touchCapDomain: the wave's sending domain for the staged-arm brand scope (the ISP plan's, else the profile's).
+func touchCapDomain(plan, profile string) string {
+	if strings.TrimSpace(plan) != "" {
+		return plan
+	}
+	return profile
 }
 
 // logTouchCapped writes one line per wave the touch-cap gate denied rows on.

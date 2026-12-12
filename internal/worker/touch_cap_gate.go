@@ -36,6 +36,8 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -46,12 +48,17 @@ import (
 )
 
 const (
-	touchCapGateLane    = "touch_cap"
-	touchCapGateKeyTTL  = 50 * time.Hour
-	touchCapGateModeTTL = 30 * time.Second
-	touchCapGateConfTTL = 60 * time.Second
-	touchCapGateMaxCap  = 12
-	touchCapGateBatch   = 500
+	touchCapGateLane = "touch_cap"
+	// touchCapGateExpiryMargin: a person key expires at the END of its Denver day + this margin (absolute EXAT), not on a
+	// sliding TTL — review 2026-12-12 #1: a 50h sliding TTL kept ~2.5 days of keys alive.
+	touchCapGateExpiryMargin = 2 * time.Hour
+	// touchCapGateCountOnly is the per-key cap passed for rows the gate must COUNT but never deny (out-of-scope brand
+	// in a staged arm, canary control person).
+	touchCapGateCountOnly = 1000
+	touchCapGateModeTTL   = 30 * time.Second
+	touchCapGateConfTTL   = 60 * time.Second
+	touchCapGateMaxCap    = 12
+	touchCapGateBatch     = 500
 	// touchCapGateStatus is DISTINCT from the agent's touch_capped/touch_capped_rsv: the agent never restores it
 	// (it is not one of its own marks), never counts it as a touch, and carries it to the next day from its daily
 	// carry job (agents.seslane.shadow gate_denials) — review 2026-12-12 findings 4 and 6.
@@ -67,23 +74,31 @@ var touchCapDenver = func() *time.Location {
 	return loc
 }()
 
-// touchCapClaimScript: KEYS[1] = the org-day epoch key, KEYS[2..] = one key per subscriber; ARGV = owner (campaign id),
-// cap, ttl seconds, a fresh epoch token. Returns {epoch, 1/0 per subscriber}. The epoch key is created once per
-// org-day (SET NX): a process that later reads a DIFFERENT epoch knows the day's sets were lost (Redis restart or
-// failover) and reports it (EpochResets, /health) — the sets restart empty, so the day under-counts from then on.
+// touchCapClaimScript: KEYS[1] = the org-day epoch key, KEYS[2..] = one key per subscriber.
+// ARGV[1] = owner (8 raw bytes of the campaign id), ARGV[2] = absolute expiry (unix s), ARGV[3] = a fresh epoch token,
+// ARGV[4..] = the cap for each subscriber key (touchCapGateCountOnly = count, never deny).
+// A person key's value is the concatenation of the 8-byte ids of the campaigns holding one of their touches (compact:
+// <= 40 bytes at cap 5, an embstr — review 2026-12-12 #2). Returns {epoch, 1/0 per subscriber}. The epoch key is
+// created once per org-day (SET NX): a process that later reads a DIFFERENT epoch knows the day's keys were lost
+// (Redis restart or failover) and reports it (EpochResets, /health).
 var touchCapClaimScript = redis.NewScript(`
 local owner = ARGV[1]
-local cap = tonumber(ARGV[2])
-local ttl = tonumber(ARGV[3])
-redis.call('SET', KEYS[1], ARGV[4], 'NX', 'EX', ttl)
+local exat = ARGV[2]
+redis.call('SET', KEYS[1], ARGV[3], 'NX', 'EXAT', exat)
 local out = {redis.call('GET', KEYS[1])}
 for i = 2, #KEYS do
   local k = KEYS[i]
-  if redis.call('SISMEMBER', k, owner) == 1 then
+  local cap = tonumber(ARGV[i + 2])
+  local v = redis.call('GET', k)
+  if not v then v = '' end
+  local held = false
+  for j = 1, #v, 8 do
+    if string.sub(v, j, j + 7) == owner then held = true break end
+  end
+  if held then
     out[i] = 1
-  elseif redis.call('SCARD', k) < cap then
-    redis.call('SADD', k, owner)
-    redis.call('EXPIRE', k, ttl)
+  elseif #v / 8 < cap then
+    redis.call('SET', k, v .. owner, 'EXAT', exat)
     out[i] = 1
   else
     out[i] = 0
@@ -91,11 +106,54 @@ for i = 2, #KEYS do
 end
 return out`)
 
+// touchCapExpiry: the end of Denver day `day` (DST-correct) + the margin, as unix seconds.
+func touchCapExpiry(day string) int64 {
+	d, err := time.ParseInLocation("2006-01-02", day, touchCapDenver)
+	if err != nil {
+		return time.Now().Add(26 * time.Hour).Unix()
+	}
+	return time.Date(d.Year(), d.Month(), d.Day()+1, 0, 0, 0, 0, touchCapDenver).Add(touchCapGateExpiryMargin).Unix()
+}
+
 // TouchCapSetting is the agent's runtime setting document (agents.seslane.shadow touch_cap_setting).
 type TouchCapSetting struct {
 	Default     any            `json:"default"`
 	Days        map[string]any `json:"days"`
 	EnforceFrom string         `json:"enforce_from"`
+	// Brands (staged arm): the apex domains whose waves the gate may DENY on; absent/empty = every brand. Waves of
+	// other brands are still COUNTED, so a person's touches everywhere count toward the cap.
+	Brands []string `json:"brands"`
+	// ControlHex (canary control): subscriber ids starting with one of these hex characters are counted, never denied.
+	ControlHex []string `json:"control_hex"`
+}
+
+// inScope: may the gate deny on a wave from this sending domain? Pure.
+func (s *TouchCapSetting) inScope(sendingDomain string) bool {
+	if s == nil || len(s.Brands) == 0 {
+		return true
+	}
+	parts := strings.Split(strings.Trim(strings.ToLower(sendingDomain), "."), ".")
+	apex := strings.Join(parts[max(0, len(parts)-2):], ".")
+	for _, b := range s.Brands {
+		if strings.ToLower(strings.TrimSpace(b)) == apex {
+			return true
+		}
+	}
+	return false
+}
+
+// control: is this person in the canary control (counted, never denied)? Pure.
+func (s *TouchCapSetting) control(sub uuid.UUID) bool {
+	if s == nil {
+		return false
+	}
+	first := sub.String()[:1]
+	for _, h := range s.ControlHex {
+		if strings.ToLower(strings.TrimSpace(h)) == first {
+			return true
+		}
+	}
+	return false
 }
 
 // capFor: the day's cap, or 0 = gate off for that day. Pure.
@@ -119,10 +177,18 @@ func touchCapInt(v any) (int, bool) {
 	return int(f), true
 }
 
+// TouchCapRedis is what the gate needs from Redis (*redis.Client satisfies it).
+type TouchCapRedis interface {
+	redis.Scripter
+	Ping(ctx context.Context) *redis.StatusCmd
+	Info(ctx context.Context, section ...string) *redis.StringCmd
+	Del(ctx context.Context, keys ...string) *redis.IntCmd
+}
+
 // TouchCapGate is wired once at boot (SetTouchCapGate); nil = off.
 type TouchCapGate struct {
 	db    *sql.DB
-	rdb   redis.Scripter
+	rdb   TouchCapRedis
 	fetch func(ctx context.Context) ([]byte, error)
 	now   func() time.Time
 
@@ -135,7 +201,11 @@ type TouchCapGate struct {
 	confErr  string
 	epochs   map[string]string // org:day -> the epoch token this process first saw (Redis-loss detection)
 
-	Admitted, Denied, FailOpen, EpochResets atomic.Int64
+	Admitted, Denied, Counted, FailOpen, EpochResets atomic.Int64
+	// evicted_keys from INFO stats (sampled every 60s by Watch): first sample and latest. Any growth = Redis is
+	// evicting, and an evicted person key silently under-counts (review 2026-12-12 #3).
+	evictedFirst, evictedLast atomic.Int64
+	evictedSampled            atomic.Bool
 }
 
 type touchCapModeEntry struct {
@@ -144,7 +214,7 @@ type touchCapModeEntry struct {
 }
 
 // NewTouchCapGate: fetch returns the setting document's bytes (S3 GetObject in production).
-func NewTouchCapGate(db *sql.DB, rdb redis.Scripter, fetch func(ctx context.Context) ([]byte, error)) *TouchCapGate {
+func NewTouchCapGate(db *sql.DB, rdb TouchCapRedis, fetch func(ctx context.Context) ([]byte, error)) *TouchCapGate {
 	return &TouchCapGate{db: db, rdb: rdb, fetch: fetch, now: time.Now, modes: map[uuid.UUID]touchCapModeEntry{},
 		epochs: map[string]string{}}
 }
@@ -250,7 +320,85 @@ func (g *TouchCapGate) Armed(ctx context.Context) (bool, string) {
 	if s == nil || s.EnforceFrom == "" {
 		return false, "touch cap setting " + TouchCapS3Key + " unreadable or has no enforce_from"
 	}
+	// Armed for today or the next Denver day (arming the evening before is the normal path: the day's counters
+	// must start empty at midnight, never mid-day) — review 2026-12-12 #4.
+	today := g.now().In(touchCapDenver)
+	d0, d1 := today.Format("2006-01-02"), today.AddDate(0, 0, 1).Format("2006-01-02")
+	if s.capFor(d0) <= 0 && s.capFor(d1) <= 0 {
+		return false, fmt.Sprintf("setting gives no valid cap for %s or %s (enforce_from %s)", d0, d1, s.EnforceFrom)
+	}
+	pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := g.rdb.Ping(pctx).Err(); err != nil { // reachable, not just configured — review #5
+		return false, "redis unreachable: " + err.Error()
+	}
 	return true, "armed from " + s.EnforceFrom
+}
+
+// Watch samples INFO stats evicted_keys every interval until ctx ends (boot goroutine).
+func (g *TouchCapGate) Watch(ctx context.Context, every time.Duration) {
+	if g == nil || g.rdb == nil {
+		return
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		g.sampleEvictions(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+func (g *TouchCapGate) sampleEvictions(ctx context.Context) {
+	ictx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	info, err := g.rdb.Info(ictx, "stats").Result()
+	if err != nil {
+		return
+	}
+	for _, line := range strings.Split(info, "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(line), "evicted_keys:"); ok {
+			n, perr := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+			if perr != nil {
+				return
+			}
+			if !g.evictedSampled.Load() {
+				g.evictedFirst.Store(n)
+				g.evictedSampled.Store(true)
+			} else if n > g.evictedLast.Load() && g.evictedLast.Load() > 0 {
+				log.Printf("[TouchCapGate] REDIS EVICTING: evicted_keys %d -> %d — gate person keys may be under-counting", g.evictedLast.Load(), n)
+			}
+			g.evictedLast.Store(n)
+			return
+		}
+	}
+}
+
+// SelfTest runs the production claim script on THIS Redis under a throw-away namespace: one synthetic person, `n`
+// distinct campaigns, cap `cap`. Returns the per-campaign verdicts; the keys are deleted before returning. Touches no
+// subscriber, no plan row, no real key.
+func (g *TouchCapGate) SelfTest(ctx context.Context, n, cap int) ([]bool, error) {
+	if g == nil || g.rdb == nil {
+		return nil, fmt.Errorf("gate not installed")
+	}
+	ns := "tc:selftest:" + uuid.NewString()
+	keys := []string{ns + ":epoch", ns + ":person"}
+	defer g.rdb.Del(context.Background(), keys...)
+	exp := time.Now().Add(10 * time.Minute).Unix()
+	out := make([]bool, 0, n)
+	for i := 0; i < n; i++ {
+		owner := uuid.New()
+		raw, err := touchCapClaimScript.Run(ctx, g.rdb, keys, string(owner[:8]), exp, uuid.NewString(), cap).Slice()
+		if err != nil || len(raw) != 2 {
+			return out, fmt.Errorf("claim %d: %v", i+1, err)
+		}
+		v, _ := raw[1].(int64)
+		out = append(out, v == 1)
+	}
+	return out, nil
 }
 
 // Status is the /health touch_cap_gate block: counters since boot + the setting this process holds.
@@ -261,9 +409,14 @@ func (g *TouchCapGate) Status() map[string]any {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	out := map[string]any{"installed": g.rdb != nil && g.db != nil, "admitted": g.Admitted.Load(), "denied": g.Denied.Load(),
-		"fail_open": g.FailOpen.Load(), "epoch_resets": g.EpochResets.Load(), "setting_error": g.confErr}
+		"counted_only": g.Counted.Load(), "fail_open": g.FailOpen.Load(), "epoch_resets": g.EpochResets.Load(),
+		"setting_error": g.confErr}
+	if g.evictedSampled.Load() {
+		out["redis_evicted_keys"], out["redis_evicted_since_boot"] = g.evictedLast.Load(), g.evictedLast.Load()-g.evictedFirst.Load()
+	}
 	if g.conf != nil {
 		out["enforce_from"], out["default"], out["days"] = g.conf.EnforceFrom, g.conf.Default, g.conf.Days
+		out["brands"], out["control_hex"] = g.conf.Brands, g.conf.ControlHex
 	}
 	if !g.confAt.IsZero() {
 		out["setting_read_at"] = g.confAt.UTC().Format(time.RFC3339)
@@ -276,17 +429,20 @@ func CurrentTouchCapGateStatus() map[string]any { return currentTouchCapGate().S
 
 // touchCapWave is the gate resolved for one wave: cap > 0 = claim before queueing.
 type touchCapWave struct {
-	g     *TouchCapGate
-	org   uuid.UUID
-	day   string
-	owner string
-	cap   int
+	g       *TouchCapGate
+	org     uuid.UUID
+	day     string
+	owner   string // 8 raw bytes of the campaign id
+	cap     int
+	inScope bool             // false = staged arm, brand not armed yet: count only
+	conf    *TouchCapSetting // for the canary control
+	exat    int64
 	// decided: plan-row id -> admitted, filled one batch ahead of the enqueue loop.
 	decided map[uuid.UUID]bool
 }
 
 // forWave resolves the gate for a wave; nil = off (the enqueue path is unchanged).
-func (g *TouchCapGate) forWave(ctx context.Context, org, campaign uuid.UUID, waveAt time.Time) *touchCapWave {
+func (g *TouchCapGate) forWave(ctx context.Context, org, campaign uuid.UUID, waveAt time.Time, sendingDomain string) *touchCapWave {
 	if g == nil || g.rdb == nil || g.db == nil {
 		return nil
 	}
@@ -294,16 +450,21 @@ func (g *TouchCapGate) forWave(ctx context.Context, org, campaign uuid.UUID, wav
 	if !g.live(ctx, org) {
 		return nil
 	}
-	c := g.setting(ctx).capFor(day)
+	conf := g.setting(ctx)
+	c := conf.capFor(day)
 	if c <= 0 {
 		return nil
 	}
-	return &touchCapWave{g: g, org: org, day: day, owner: campaign.String(), cap: c, decided: map[uuid.UUID]bool{}}
+	return &touchCapWave{g: g, org: org, day: day, owner: string(campaign[:8]), cap: c, inScope: conf.inScope(sendingDomain),
+		conf: conf, exat: touchCapExpiry(day), decided: map[uuid.UUID]bool{}}
 }
 
-func (w *touchCapWave) key(sub uuid.UUID) string {
-	return fmt.Sprintf("tcap:%s:%s:%s", w.org, w.day, sub)
+// prefix: tc:{first 8 hex of org}:{yymmdd}: — compact keys (review #2).
+func (w *touchCapWave) prefix() string {
+	return "tc:" + w.org.String()[:8] + ":" + strings.ReplaceAll(w.day[2:], "-", "") + ":"
 }
+
+func (w *touchCapWave) key(sub uuid.UUID) string { return w.prefix() + sub.String() }
 
 // claim decides a batch of (plan-row id, subscriber) atomically and records the verdicts. Redis error = admit all.
 func (w *touchCapWave) claim(ctx context.Context, planIDs, subs []uuid.UUID) {
@@ -311,11 +472,19 @@ func (w *touchCapWave) claim(ctx context.Context, planIDs, subs []uuid.UUID) {
 		return
 	}
 	keys := make([]string, len(subs)+1)
-	keys[0] = fmt.Sprintf("tcap:%s:%s:epoch", w.org, w.day)
+	args := make([]any, 0, len(subs)+3)
+	args = append(args, w.owner, w.exat, uuid.NewString())
+	keys[0] = w.prefix() + "epoch"
+	countOnly := make([]bool, len(subs))
 	for i, s := range subs {
 		keys[i+1] = w.key(s)
+		c := w.cap
+		if !w.inScope || w.conf.control(s) {
+			c, countOnly[i] = touchCapGateCountOnly, true
+		}
+		args = append(args, c)
 	}
-	raw, err := touchCapClaimScript.Run(ctx, w.g.rdb, keys, w.owner, w.cap, int(touchCapGateKeyTTL.Seconds()), uuid.NewString()).Slice()
+	raw, err := touchCapClaimScript.Run(ctx, w.g.rdb, keys, args...).Slice()
 	var res []int64
 	if err == nil && len(raw) == len(planIDs)+1 {
 		w.g.epochCheck(w.org.String()+":"+w.day, fmt.Sprint(raw[0]))
@@ -335,10 +504,13 @@ func (w *touchCapWave) claim(ctx context.Context, planIDs, subs []uuid.UUID) {
 	for i, id := range planIDs {
 		ok := res[i] == 1
 		w.decided[id] = ok
-		if ok {
-			w.g.Admitted.Add(1)
-		} else {
+		switch {
+		case !ok:
 			w.g.Denied.Add(1)
+		case countOnly[i]:
+			w.g.Counted.Add(1)
+		default:
+			w.g.Admitted.Add(1)
 		}
 	}
 }

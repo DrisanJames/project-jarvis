@@ -50,7 +50,7 @@ func TestTouchCapGate_ConcurrentAdmissionsAtCapMinusOneAdmitExactlyOne(t *testin
 	org, sub := uuid.New(), uuid.New()
 	ctx := context.Background()
 	for i := 0; i < 4; i++ { // 4 earlier campaigns = cap-1 touches
-		w := g.forWave(ctx, org, uuid.New(), tcWaveAt)
+		w := g.forWave(ctx, org, uuid.New(), tcWaveAt, "em.refinanceratesusa.com")
 		if w == nil || !w.admit(ctx, uuid.New(), sub, nil) {
 			t.Fatalf("touch %d should be admitted", i+1)
 		}
@@ -58,7 +58,7 @@ func TestTouchCapGate_ConcurrentAdmissionsAtCapMinusOneAdmitExactlyOne(t *testin
 	const n = 32
 	waves := make([]*touchCapWave, n)
 	for i := range waves {
-		waves[i] = g.forWave(ctx, org, uuid.New(), tcWaveAt)
+		waves[i] = g.forWave(ctx, org, uuid.New(), tcWaveAt, "em.refinanceratesusa.com")
 	}
 	var wg sync.WaitGroup
 	results := make([]bool, n)
@@ -82,9 +82,13 @@ func TestTouchCapGate_ConcurrentAdmissionsAtCapMinusOneAdmitExactlyOne(t *testin
 	if admitted != 1 {
 		t.Fatalf("concurrent admissions at cap-1: want exactly 1 admitted, got %d", admitted)
 	}
-	key := "tcap:" + org.String() + ":" + tcDay + ":" + sub.String()
-	if m, _ := mr.SMembers(key); len(m) != 5 {
-		t.Fatalf("want 5 campaigns holding the person's touches, got %d", len(m))
+	key := "tc:" + org.String()[:8] + ":261213:" + sub.String()
+	if v, _ := mr.Get(key); len(v) != 5*8 {
+		t.Fatalf("want 5 campaigns (8 bytes each) holding the person's touches, got %d bytes", len(v))
+	}
+	// Absolute expiry: end of Denver 12-13 + 2h = 2026-12-14 09:00Z (review #1: no sliding 50h TTL).
+	if ttl := mr.TTL(key); ttl <= 0 {
+		t.Fatalf("person key must carry an expiry, got %v", ttl)
 	}
 }
 
@@ -92,13 +96,13 @@ func TestTouchCapGate_ConcurrentAdmissionsAtCapMinusOneAdmitExactlyOne(t *testin
 func TestTouchCapGate_SameCampaignRetryIsIdempotent(t *testing.T) {
 	g, _, _ := tcGate(t, "live", `{"default":1,"enforce_from":"2026-12-13"}`)
 	ctx, org, camp, sub := context.Background(), uuid.New(), uuid.New(), uuid.New()
-	if !g.forWave(ctx, org, camp, tcWaveAt).admit(ctx, uuid.New(), sub, nil) {
+	if !g.forWave(ctx, org, camp, tcWaveAt, "em.refinanceratesusa.com").admit(ctx, uuid.New(), sub, nil) {
 		t.Fatal("first touch must be admitted")
 	}
-	if !g.forWave(ctx, org, camp, tcWaveAt).admit(ctx, uuid.New(), sub, nil) {
+	if !g.forWave(ctx, org, camp, tcWaveAt, "em.refinanceratesusa.com").admit(ctx, uuid.New(), sub, nil) {
 		t.Fatal("a retry of the same campaign must be admitted again (idempotent), not counted as a second touch")
 	}
-	if g.forWave(ctx, org, uuid.New(), tcWaveAt).admit(ctx, uuid.New(), sub, nil) {
+	if g.forWave(ctx, org, uuid.New(), tcWaveAt, "em.refinanceratesusa.com").admit(ctx, uuid.New(), sub, nil) {
 		t.Fatal("a different campaign at cap 1 must be denied")
 	}
 }
@@ -106,7 +110,7 @@ func TestTouchCapGate_SameCampaignRetryIsIdempotent(t *testing.T) {
 // NEGATIVE CONTROL: lane shadow -> no gate for the wave, nothing written to Redis.
 func TestTouchCapGate_ShadowLaneWritesNothing(t *testing.T) {
 	g, mr, _ := tcGate(t, "shadow", tcArmed)
-	if w := g.forWave(context.Background(), uuid.New(), uuid.New(), tcWaveAt); w != nil {
+	if w := g.forWave(context.Background(), uuid.New(), uuid.New(), tcWaveAt, "em.refinanceratesusa.com"); w != nil {
 		t.Fatal("lane shadow must leave the enqueue path ungated")
 	}
 	if keys := mr.Keys(); len(keys) != 0 {
@@ -118,7 +122,7 @@ func TestTouchCapGate_ShadowLaneWritesNothing(t *testing.T) {
 func TestTouchCapGate_DayBeforeEnforceFromIsUngated(t *testing.T) {
 	g, mr, _ := tcGate(t, "live", tcArmed)
 	at := time.Date(2026, 12, 13, 5, 0, 0, 0, time.UTC) // 2026-12-12 22:00 MT
-	if w := g.forWave(context.Background(), uuid.New(), uuid.New(), at); w != nil {
+	if w := g.forWave(context.Background(), uuid.New(), uuid.New(), at, "em.refinanceratesusa.com"); w != nil {
 		t.Fatal("12-12 (before enforce_from) must stay ungated")
 	}
 	if len(mr.Keys()) != 0 {
@@ -152,16 +156,16 @@ func TestTouchCapSetting_CapFor(t *testing.T) {
 func TestTouchCapGate_SettingUnreadable(t *testing.T) {
 	g, _, _ := tcGate(t, "live", tcArmed)
 	g.fetch = func(context.Context) ([]byte, error) { return nil, errors.New("AccessDenied") }
-	if w := g.forWave(context.Background(), uuid.New(), uuid.New(), tcWaveAt); w != nil {
+	if w := g.forWave(context.Background(), uuid.New(), uuid.New(), tcWaveAt, "em.refinanceratesusa.com"); w != nil {
 		t.Fatal("never-read setting must leave the gate off")
 	}
 	g2, _, _ := tcGate(t, "live", tcArmed)
-	if g2.forWave(context.Background(), uuid.New(), uuid.New(), tcWaveAt) == nil {
+	if g2.forWave(context.Background(), uuid.New(), uuid.New(), tcWaveAt, "em.refinanceratesusa.com") == nil {
 		t.Fatal("armed setting must gate")
 	}
 	g2.fetch = func(context.Context) ([]byte, error) { return nil, errors.New("AccessDenied") }
 	g2.confAt = time.Time{} // force a re-read
-	if g2.forWave(context.Background(), uuid.New(), uuid.New(), tcWaveAt) == nil {
+	if g2.forWave(context.Background(), uuid.New(), uuid.New(), tcWaveAt, "em.refinanceratesusa.com") == nil {
 		t.Fatal("a failed re-read must keep the last good setting")
 	}
 }
@@ -169,7 +173,7 @@ func TestTouchCapGate_SettingUnreadable(t *testing.T) {
 // Redis down = fail open (the agent tick still caps); counted.
 func TestTouchCapGate_RedisDownFailsOpen(t *testing.T) {
 	g, mr, _ := tcGate(t, "live", tcArmed)
-	w := g.forWave(context.Background(), uuid.New(), uuid.New(), tcWaveAt)
+	w := g.forWave(context.Background(), uuid.New(), uuid.New(), tcWaveAt, "em.refinanceratesusa.com")
 	mr.Close()
 	if !w.admit(context.Background(), uuid.New(), uuid.New(), nil) {
 		t.Fatal("Redis down must admit")
@@ -206,10 +210,10 @@ func TestEnqueueWaveSetBased_TouchCapDeniesOverCapPerson(t *testing.T) {
 	p.remaining = 3
 	over, ok1, ok2 := uuid.New(), uuid.New(), uuid.New()
 	// `over` already holds today's one touch from another campaign.
-	if !g.forWave(ctx, p.orgID, uuid.New(), tcWaveAt).admit(ctx, uuid.New(), over, nil) {
+	if !g.forWave(ctx, p.orgID, uuid.New(), tcWaveAt, "em.refinanceratesusa.com").admit(ctx, uuid.New(), over, nil) {
 		t.Fatal("setup")
 	}
-	p.touchCap = g.forWave(ctx, p.orgID, p.campaignID, tcWaveAt)
+	p.touchCap = g.forWave(ctx, p.orgID, p.campaignID, tcWaveAt, "em.refinanceratesusa.com")
 	if p.touchCap == nil {
 		t.Fatal("gate must be on")
 	}
@@ -323,13 +327,13 @@ func TestTouchCapGate_NonAtomicCheckThenSetOverAdmits(t *testing.T) {
 func TestTouchCapGate_EpochResetDetected(t *testing.T) {
 	g, mr, _ := tcGate(t, "live", tcArmed)
 	ctx, org := context.Background(), uuid.New()
-	g.forWave(ctx, org, uuid.New(), tcWaveAt).admit(ctx, uuid.New(), uuid.New(), nil)
-	g.forWave(ctx, org, uuid.New(), tcWaveAt).admit(ctx, uuid.New(), uuid.New(), nil)
+	g.forWave(ctx, org, uuid.New(), tcWaveAt, "em.refinanceratesusa.com").admit(ctx, uuid.New(), uuid.New(), nil)
+	g.forWave(ctx, org, uuid.New(), tcWaveAt, "em.refinanceratesusa.com").admit(ctx, uuid.New(), uuid.New(), nil)
 	if g.EpochResets.Load() != 0 {
 		t.Fatal("no reset yet")
 	}
 	mr.FlushAll()
-	g.forWave(ctx, org, uuid.New(), tcWaveAt).admit(ctx, uuid.New(), uuid.New(), nil)
+	g.forWave(ctx, org, uuid.New(), tcWaveAt, "em.refinanceratesusa.com").admit(ctx, uuid.New(), uuid.New(), nil)
 	if g.EpochResets.Load() != 1 {
 		t.Fatalf("want 1 epoch reset after the sets were lost, got %d", g.EpochResets.Load())
 	}
@@ -379,4 +383,111 @@ func TestTouchCapGate_SettingFetchBoundedSingleFlight(t *testing.T) {
 	if calls != 1 {
 		t.Fatalf("want 1 fetch in flight, got %d", calls)
 	}
+}
+
+
+// Expiry is the END of the Denver day + 2h, DST-correct.
+func TestTouchCapExpiry(t *testing.T) {
+	if got, want := touchCapExpiry("2026-12-13"), time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC).Unix(); got != want {
+		t.Fatalf("winter: got %v want %v", time.Unix(got, 0).UTC(), time.Unix(want, 0).UTC())
+	}
+	if got, want := touchCapExpiry("2026-07-01"), time.Date(2026, 7, 2, 8, 0, 0, 0, time.UTC).Unix(); got != want {
+		t.Fatalf("summer: got %v want %v", time.Unix(got, 0).UTC(), time.Unix(want, 0).UTC())
+	}
+}
+
+// STAGED ARM: brands allow-list. An out-of-scope brand's wave is never denied but its touch COUNTS; an in-scope
+// brand's wave is denied once the person holds the cap across both.
+func TestTouchCapGate_StagedArmBrandsCountButDenyOnlyInScope(t *testing.T) {
+	g, _, _ := tcGate(t, "live", `{"default":2,"enforce_from":"2026-12-13","brands":["refinanceratesusa.com","thingoftheday.org"]}`)
+	ctx, org, sub := context.Background(), uuid.New(), uuid.New()
+	for i := 0; i < 3; i++ { // 3 touches from an out-of-scope brand: all admitted (count only)
+		if !g.forWave(ctx, org, uuid.New(), tcWaveAt, "em.discountblog.com").admit(ctx, uuid.New(), sub, nil) {
+			t.Fatalf("out-of-scope brand touch %d must never be denied", i+1)
+		}
+	}
+	if g.Counted.Load() != 3 || g.Denied.Load() != 0 {
+		t.Fatalf("want 3 counted-only, 0 denied; got %d / %d", g.Counted.Load(), g.Denied.Load())
+	}
+	if g.forWave(ctx, org, uuid.New(), tcWaveAt, "em.thingoftheday.org").admit(ctx, uuid.New(), sub, nil) {
+		t.Fatal("in-scope brand must be denied: the person already holds 3 touches > cap 2")
+	}
+	// NEGATIVE CONTROL: a fresh person in an in-scope brand is admitted up to the cap.
+	other := uuid.New()
+	w := g.forWave(ctx, org, uuid.New(), tcWaveAt, "m.refinanceratesusa.com")
+	if !w.admit(ctx, uuid.New(), other, nil) {
+		t.Fatal("fresh person must be admitted")
+	}
+}
+
+// CANARY CONTROL: control_hex people are counted, never denied.
+func TestTouchCapGate_ControlHexNeverDenied(t *testing.T) {
+	g, _, _ := tcGate(t, "live", `{"default":1,"enforce_from":"2026-12-13","control_hex":["0"]}`)
+	ctx, org := context.Background(), uuid.New()
+	ctl := uuid.MustParse("0aaaaaaa-0000-4000-8000-000000000000")
+	exp := uuid.MustParse("1aaaaaaa-0000-4000-8000-000000000000")
+	for i := 0; i < 3; i++ {
+		if !g.forWave(ctx, org, uuid.New(), tcWaveAt, "em.refinanceratesusa.com").admit(ctx, uuid.New(), ctl, nil) {
+			t.Fatal("control person must never be denied")
+		}
+	}
+	g.forWave(ctx, org, uuid.New(), tcWaveAt, "em.refinanceratesusa.com").admit(ctx, uuid.New(), exp, nil)
+	if g.forWave(ctx, org, uuid.New(), tcWaveAt, "em.refinanceratesusa.com").admit(ctx, uuid.New(), exp, nil) {
+		t.Fatal("treatment person over cap 1 must be denied")
+	}
+}
+
+func TestTouchCapSetting_InScope(t *testing.T) {
+	s := &TouchCapSetting{Brands: []string{"refinanceratesusa.com"}}
+	for d, want := range map[string]bool{"em.refinanceratesusa.com": true, "m.refinanceratesusa.com": true,
+		"refinanceratesusa.com": true, "em.thingoftheday.org": false, "": false} {
+		if s.inScope(d) != want {
+			t.Fatalf("inScope(%q) want %v", d, want)
+		}
+	}
+	if !(&TouchCapSetting{}).inScope("em.anything.com") {
+		t.Fatal("no brands = every brand")
+	}
+}
+
+// The prod proof: 7 claims at cap 5 -> exactly 5 admits, 2 denials; the throw-away keys are gone afterwards.
+func TestTouchCapGate_SelfTestSevenAtCapFive(t *testing.T) {
+	g, mr, _ := tcGate(t, "live", tcArmed)
+	got, err := g.SelfTest(context.Background(), 7, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, ok := range got {
+		if ok {
+			n++
+		}
+	}
+	if len(got) != 7 || n != 5 || got[5] || got[6] {
+		t.Fatalf("want 5 admits then 2 denials, got %v", got)
+	}
+	if k := mr.Keys(); len(k) != 0 {
+		t.Fatalf("self-test must clean up its keys, left %v", k)
+	}
+}
+
+// Armed requires a valid cap for today or tomorrow, and Redis reachable.
+func TestTouchCapGate_ArmedNeedsValidCapAndRedis(t *testing.T) {
+	g, mr, _ := tcGate(t, "live", `{"default":5,"enforce_from":"2027-03-01"}`)
+	g.now = func() time.Time { return tcWaveAt }
+	if ok, _ := g.Armed(context.Background()); ok {
+		t.Fatal("enforce_from months away must not arm")
+	}
+	g2, mr2, _ := tcGate(t, "live", `{"default":"five","enforce_from":"2026-12-13"}`)
+	g2.now = func() time.Time { return tcWaveAt }
+	if ok, _ := g2.Armed(context.Background()); ok {
+		t.Fatal("an invalid default must not arm")
+	}
+	g3, mr3, _ := tcGate(t, "live", tcArmed)
+	g3.now = func() time.Time { return tcWaveAt }
+	mr3.Close()
+	if ok, why := g3.Armed(context.Background()); ok {
+		t.Fatalf("redis down must not arm (%s)", why)
+	}
+	_, _ = mr, mr2
 }
